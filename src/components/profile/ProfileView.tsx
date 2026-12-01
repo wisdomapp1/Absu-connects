@@ -1,41 +1,42 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect, useCallback, useMemo } from 'react';
 import { useApp } from '../../context/AppContext.tsx';
 import { useAuth } from '../../context/AuthContext.tsx';
 import { supabase } from '../../lib/supabase.ts';
+import { safeStorage } from '../../utils/safeStorage.ts';
 import { Avatar } from '../common/Avatar.tsx';
-import { LinkifiedText } from '../common/LinkifiedText.tsx';
 import { PostCard } from '../home/PostCard.tsx';
+import { PostComposer } from '../home/PostComposer.tsx';
 import { MrAnonymousPageView } from '../pages/MrAnonymousPageView.tsx';
 import { UserFriendsModal } from './UserFriendsModal.tsx';
 import { ProfilePhotoModal } from './ProfilePhotoModal.tsx';
+import { ProfileHeader } from './ProfileHeader.tsx';
+import { ProfileFriendsPreview } from './ProfileFriendsPreview.tsx';
+import { ProfileAboutSection } from './ProfileAboutSection.tsx';
+import { CreatePageModal } from '../pages/CreatePageModal.tsx';
+import { CreateStoryModal } from '../stories/CreateStoryModal.tsx';
 import { MR_ANONYMOUS_PAGE_ID } from '../../lib/pageService.ts';
 import { EXCLUDED_STUDENT_IDS, fetchProfileById } from '../../lib/profileService.ts';
 import { fetchUserPosts, fetchSavedPosts } from '../../lib/postService.ts';
+import { fetchAcceptedFriends } from '../../lib/friendService.ts';
 import { isVideoPost } from '../../lib/reelsService.ts';
-import { CreatePageModal } from '../pages/CreatePageModal.tsx';
+import {
+  computeMutualFriends,
+  extractProfilePhotos,
+  extractProfileReels,
+} from '../../lib/profileViewUtils.ts';
 import type { User, Post } from '../../types/index.ts';
 import {
-  Edit3,
-  MessageSquare,
-  UserPlus,
-  UserCheck,
-  MapPin,
-  GraduationCap,
-  BookOpen,
-  Calendar,
-  ArrowLeft,
-  ShieldAlert,
-  Camera,
-  Users,
-  Loader2,
-  UserX,
-  MoreVertical,
-  Settings,
-  Trash2,
-  Building2,
   AlertTriangle,
-  Bookmark,
+  ArrowLeft,
   ArrowRightLeft,
+  Bookmark,
+  Heart,
+  Image as ImageIcon,
+  Loader2,
+  Play,
+  ShieldBan,
+  UserMinus,
+  UserX,
   X,
 } from 'lucide-react';
 import { ReelsIcon } from '../common/ReelsIcon.tsx';
@@ -47,61 +48,98 @@ interface ProfileViewProps {
   isAnotherUser?: boolean;
 }
 
+type ProfileTab = 'posts' | 'photos' | 'reels' | 'about' | 'saved';
+
 export const ProfileView: React.FC<ProfileViewProps> = ({ isAnotherUser = false }) => {
   const {
     currentUser,
     selectedUserId,
     selectedUser,
     posts,
+    friends: myFriends,
+    friendRequests,
     setEditProfileModalOpen,
     sendFriendRequest,
     cancelFriendRequest,
+    acceptFriendRequest,
+    declineFriendRequest,
+    removeFriend,
+    blockUser,
+    unblockUser,
+    blockedUserIds,
     startConversationWithUser,
     goBack,
     addToast,
-    users,
     isUserOnline,
     isSuperAdmin,
     openAdminDashboard,
     navigateTo,
     managedPages,
     switchIdentity,
+    setImageLightboxUrl,
   } = useApp();
-  const { signOut } = useAuth();
+  const { user, signOut, isLegacyIncompleteProfile } = useAuth();
 
-  const [activeTab, setActiveTab] = useState<'posts' | 'saved' | 'about'>('posts');
+  const [activeTab, setActiveTab] = useState<ProfileTab>('posts');
   const [savedFilter, setSavedFilter] = useState<'all' | 'reels'>('all');
   const [fetchedSavedPosts, setFetchedSavedPosts] = useState<Post[] | null>(null);
   const [loadingSaved, setLoadingSaved] = useState(false);
+
   const [friendsModalOpen, setFriendsModalOpen] = useState(false);
   const [photoModalOpen, setPhotoModalOpen] = useState(false);
-  const [menuOpen, setMenuOpen] = useState(false);
+  const [storyModalOpen, setStoryModalOpen] = useState(false);
   const [createPageModalOpen, setCreatePageModalOpen] = useState(false);
   const [pageSelectorOpen, setPageSelectorOpen] = useState(false);
   const [switchingPageId, setSwitchingPageId] = useState<string | null>(null);
+
+  const [confirmModal, setConfirmModal] = useState<
+    null | { kind: 'unfriend' | 'block' | 'unblock'; target: User }
+  >(null);
+  const [confirmBusy, setConfirmBusy] = useState(false);
+
   const [deleteModalOpen, setDeleteModalOpen] = useState(false);
   const [deleteConfirmationText, setDeleteConfirmationText] = useState('');
   const [isDeletingAccount, setIsDeletingAccount] = useState(false);
+
   const [fetchedUser, setFetchedUser] = useState<User | null>(null);
   const [loadingProfile, setLoadingProfile] = useState<boolean>(false);
   const [fetchedUserPosts, setFetchedUserPosts] = useState<Post[] | null>(null);
+  const [loadingUserPosts, setLoadingUserPosts] = useState<boolean>(false);
+
+  const [targetFriends, setTargetFriends] = useState<User[]>([]);
+  const [loadingFriendsPreview, setLoadingFriendsPreview] = useState<boolean>(false);
+  const [friendsPrivacyBlocked, setFriendsPrivacyBlocked] = useState<boolean>(false);
+  const [friendsPrivacyReason, setFriendsPrivacyReason] = useState<string | null>(null);
+
+  // Reset tab & transient modals when switching target user
+  useEffect(() => {
+    setActiveTab('posts');
+    setFetchedUserPosts(null);
+    setConfirmModal(null);
+  }, [isAnotherUser, selectedUserId]);
 
   // Resiliently resolve another user's profile from selectedUser, posts cache, or Supabase
-  React.useEffect(() => {
-    if (!isAnotherUser || !selectedUserId) return;
-    if (selectedUser) {
+  useEffect(() => {
+    if (!isAnotherUser || !selectedUserId) {
+      setFetchedUser(null);
+      setLoadingProfile(false);
+      return;
+    }
+
+    if (selectedUser && selectedUser.id === selectedUserId) {
       setFetchedUser(selectedUser);
+    } else {
+      const cachedAuthor = posts.find((p) => p.author.id === selectedUserId)?.author;
+      if (cachedAuthor) {
+        setFetchedUser(cachedAuthor);
+      }
     }
 
-    // Check posts cache first for instant rendering
-    const cachedAuthor = posts.find((p) => p.author.id === selectedUserId)?.author;
-    if (cachedAuthor && !selectedUser) {
-      setFetchedUser(cachedAuthor);
-    }
-
-    // Asynchronously fetch profile from Supabase
     let isCancelled = false;
-    if (!selectedUser) setLoadingProfile(true);
+    if (!selectedUser || selectedUser.id !== selectedUserId) {
+      setLoadingProfile(true);
+    }
+
     fetchProfileById(selectedUserId)
       .then((prof) => {
         if (!isCancelled && prof) {
@@ -118,39 +156,89 @@ export const ProfileView: React.FC<ProfileViewProps> = ({ isAnotherUser = false 
     };
   }, [isAnotherUser, selectedUserId, selectedUser, posts]);
 
-  // Identify target profile user — NEVER fall back to currentUser when viewing another student!
+  // Identify target profile user — NEVER fall back to currentUser when viewing another student
   const profileUser: User | null = isAnotherUser
-    ? (selectedUser || fetchedUser || posts.find((p) => p.author.id === selectedUserId)?.author || null)
+    ? selectedUser?.id === selectedUserId
+      ? selectedUser
+      : fetchedUser || posts.find((p) => p.author.id === selectedUserId)?.author || null
     : currentUser;
 
   const isMe = !isAnotherUser || (profileUser ? profileUser.id === currentUser.id : false);
+  const profileId = profileUser?.id || '';
 
-  // Fetch up-to-date posts & fresh signed media URLs specifically for the viewed profile
-  React.useEffect(() => {
-    const targetId = profileUser?.id;
-    if (!targetId) return;
+  // Load up-to-date posts & fresh signed media URLs for the viewed profile
+  useEffect(() => {
+    if (!profileId) return;
     let cancelled = false;
-    fetchUserPosts(targetId, currentUser.id)
+    setLoadingUserPosts(true);
+    fetchUserPosts(profileId, currentUser.id)
       .then((loaded) => {
         if (!cancelled) {
           setFetchedUserPosts(loaded);
         }
       })
-      .catch(() => {});
+      .catch(() => {})
+      .finally(() => {
+        if (!cancelled) setLoadingUserPosts(false);
+      });
     return () => {
       cancelled = true;
     };
-  }, [profileUser?.id, currentUser.id, posts.length]);
+  }, [profileId, currentUser.id, posts.length]);
 
-  // Reset tab when switching into another user's profile
-  React.useEffect(() => {
+  // Load real accepted friends list (and privacy status) for the profile preview & stats
+  useEffect(() => {
+    if (!profileId) return;
+    let cancelled = false;
+
+    if (isMe) {
+      setTargetFriends(myFriends);
+      setFriendsPrivacyBlocked(false);
+      setFriendsPrivacyReason(null);
+      setLoadingFriendsPreview(false);
+      return;
+    }
+
+    setLoadingFriendsPreview(true);
+    setFriendsPrivacyBlocked(false);
+    setFriendsPrivacyReason(null);
+
+    fetchAcceptedFriends(profileId, user?.id || currentUser.id)
+      .then((res) => {
+        if (cancelled) return;
+        if (res.allowed) {
+          setTargetFriends(res.friends);
+          setFriendsPrivacyBlocked(false);
+          setFriendsPrivacyReason(null);
+        } else {
+          setTargetFriends([]);
+          setFriendsPrivacyBlocked(true);
+          setFriendsPrivacyReason(res.privacyReason || 'This student keeps their friend list private.');
+        }
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setTargetFriends([]);
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setLoadingFriendsPreview(false);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [profileId, isMe, myFriends, user?.id, currentUser.id, profileUser?.relationshipState]);
+
+  // Guard saved tab if switching away from own profile
+  useEffect(() => {
     if (!isMe && activeTab === 'saved') {
       setActiveTab('posts');
     }
   }, [isMe, activeTab]);
 
   // Load saved posts for own profile when Saved tab is opened or bookmark state changes
-  const loadProfileSavedPosts = React.useCallback(async () => {
+  const loadProfileSavedPosts = useCallback(async () => {
     if (!isMe || !currentUser.id) return;
     setLoadingSaved(true);
     try {
@@ -163,12 +251,12 @@ export const ProfileView: React.FC<ProfileViewProps> = ({ isAnotherUser = false 
     }
   }, [isMe, currentUser.id]);
 
-  React.useEffect(() => {
+  useEffect(() => {
     if (!isMe || !currentUser.id || activeTab !== 'saved') return;
     void loadProfileSavedPosts();
   }, [isMe, currentUser.id, activeTab, loadProfileSavedPosts]);
 
-  React.useEffect(() => {
+  useEffect(() => {
     const handleSavedChange = (evt: Event) => {
       const detail = (evt as CustomEvent<{ postId?: string; isSaved?: boolean }>).detail;
       if (!detail?.postId || typeof detail.isSaved !== 'boolean') return;
@@ -182,7 +270,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({ isAnotherUser = false 
     return () => window.removeEventListener('absu:saved-posts-changed', handleSavedChange);
   }, [activeTab, loadProfileSavedPosts]);
 
-  const mySavedPosts = React.useMemo(() => {
+  const mySavedPosts = useMemo(() => {
     if (!isMe) return [];
     const contextSaved = posts.filter((p) => p.isSaved);
     const contextMap = new Map(posts.map((p) => [p.id, p]));
@@ -204,39 +292,88 @@ export const ProfileView: React.FC<ProfileViewProps> = ({ isAnotherUser = false 
     return Array.from(merged.values());
   }, [isMe, posts, fetchedSavedPosts]);
 
-  const mySavedReels = React.useMemo(
+  const mySavedReels = useMemo(
     () => mySavedPosts.filter((p) => isVideoPost(p)),
     [mySavedPosts]
   );
 
   const displayedSavedPosts = savedFilter === 'reels' ? mySavedReels : mySavedPosts;
 
-  // If viewing another user and profile is still loading
+  const cachedUserPosts = useMemo(
+    () => (profileId ? posts.filter((p) => p.author.id === profileId) : []),
+    [posts, profileId]
+  );
+
+  const userPosts = useMemo(() => {
+    if (fetchedUserPosts && fetchedUserPosts.length >= cachedUserPosts.length) {
+      return fetchedUserPosts;
+    }
+    return cachedUserPosts;
+  }, [fetchedUserPosts, cachedUserPosts]);
+
+  const profilePhotos = useMemo(() => extractProfilePhotos(userPosts), [userPosts]);
+  const profileReels = useMemo(() => extractProfileReels(userPosts), [userPosts]);
+
+  const mutualSummary = useMemo(
+    () =>
+      isMe
+        ? { mutualFriends: [], mutualCount: 0 }
+        : computeMutualFriends(myFriends, targetFriends),
+    [isMe, myFriends, targetFriends]
+  );
+
+  const mutualFriendIds = useMemo(
+    () => new Set(mutualSummary.mutualFriends.map((f) => f.id)),
+    [mutualSummary.mutualFriends]
+  );
+
+  const incomingRequest = useMemo(
+    () =>
+      profileId
+        ? friendRequests.find((r) => r.type === 'received' && r.user.id === profileId)
+        : undefined,
+    [friendRequests, profileId]
+  );
+
+  const profileAudience = useMemo<'campus' | 'friends' | 'public'>(() => {
+    if (!profileId) return 'campus';
+    const raw = safeStorage.getItem(`absu_profile_audience_${profileId}`);
+    if (raw === 'friends' || raw === 'public' || raw === 'campus') {
+      return raw;
+    }
+    return 'campus';
+  }, [profileId]);
+
+  // Loading state while another user's profile resolves
   if (isAnotherUser && !profileUser && loadingProfile) {
     return (
       <div className="flex flex-col gap-4">
         <button
+          type="button"
           onClick={goBack}
-          className="self-start flex items-center gap-2 px-3 py-1.5 rounded-xl bg-[var(--color-bg-card)] border border-[var(--color-border)] text-xs font-semibold text-[var(--color-text-secondary)] hover:text-[var(--color-text-primary)] transition-colors"
+          className="self-start min-h-[40px] flex items-center gap-2 px-3.5 py-1.5 rounded-xl bg-[var(--color-bg-card)] border border-[var(--color-border)] text-xs font-semibold text-[var(--color-text-secondary)] hover:text-[var(--color-text-primary)] transition-colors"
         >
           <ArrowLeft className="w-4 h-4" />
           <span>Back</span>
         </button>
-        <div className="bg-[var(--color-bg-card)] border border-[var(--color-border)] rounded-2xl overflow-hidden shadow-sm p-8 text-center flex flex-col items-center justify-center gap-3">
+        <div className="bg-[var(--color-bg-card)] border border-[var(--color-border)] rounded-2xl overflow-hidden shadow-sm p-10 text-center flex flex-col items-center justify-center gap-3">
           <Loader2 className="w-8 h-8 text-[var(--color-primary)] animate-spin" />
-          <p className="text-sm font-semibold text-[var(--color-text-secondary)]">Loading student profile...</p>
+          <p className="text-sm font-semibold text-[var(--color-text-secondary)]">
+            Loading student profile...
+          </p>
         </div>
       </div>
     );
   }
 
-  // If profile not found
+  // Profile not found state
   if (!profileUser) {
     return (
       <div className="flex flex-col gap-4">
         <button
+          type="button"
           onClick={goBack}
-          className="self-start flex items-center gap-2 px-3 py-1.5 rounded-xl bg-[var(--color-bg-card)] border border-[var(--color-border)] text-xs font-semibold text-[var(--color-text-secondary)] hover:text-[var(--color-text-primary)] transition-colors"
+          className="self-start min-h-[40px] flex items-center gap-2 px-3.5 py-1.5 rounded-xl bg-[var(--color-bg-card)] border border-[var(--color-border)] text-xs font-semibold text-[var(--color-text-secondary)] hover:text-[var(--color-text-primary)] transition-colors"
         >
           <ArrowLeft className="w-4 h-4" />
           <span>Back</span>
@@ -246,14 +383,17 @@ export const ProfileView: React.FC<ProfileViewProps> = ({ isAnotherUser = false 
             <UserX className="w-6 h-6" />
           </div>
           <div>
-            <h3 className="text-base font-bold text-[var(--color-text-primary)]">Student Profile Not Found</h3>
+            <h3 className="text-base font-bold text-[var(--color-text-primary)]">
+              Student Profile Not Found
+            </h3>
             <p className="text-xs text-[var(--color-text-secondary)] mt-1">
               This account may have been renamed or is temporarily unavailable.
             </p>
           </div>
           <button
+            type="button"
             onClick={goBack}
-            className="mt-2 px-4 py-2 rounded-xl bg-[var(--color-primary)] text-white text-xs font-bold hover:bg-[var(--color-primary-hover)] transition-colors"
+            className="mt-2 min-h-[40px] px-4 py-2 rounded-xl bg-[var(--color-primary)] text-white text-xs font-bold hover:bg-[var(--color-primary-hover)] transition-colors"
           >
             Go Back
           </button>
@@ -271,320 +411,335 @@ export const ProfileView: React.FC<ProfileViewProps> = ({ isAnotherUser = false 
     return <MrAnonymousPageView />;
   }
 
-  // Filter posts by this user, preferring freshly loaded & signed profile posts
-  const cachedUserPosts = posts.filter((p) => p.author.id === profileUser.id);
-  const userPosts =
-    fetchedUserPosts && fetchedUserPosts.length >= cachedUserPosts.length
-      ? fetchedUserPosts
-      : cachedUserPosts;
-
-  const friendsCount = isMe
-    ? users.filter((u) => u.relationshipState === 'friends').length
-    : (profileUser.mutualFriendsCount ?? 0);
-
   const activeManagedPages = managedPages.filter((entry) => entry.page.status === 'active');
+  const isBlocked = !isMe && blockedUserIds.has(profileUser.id);
+  const friendsCountDisplay = isMe
+    ? myFriends.length
+    : friendsPrivacyBlocked
+    ? null
+    : loadingFriendsPreview
+    ? profileUser.mutualFriendsCount ?? null
+    : targetFriends.length;
+
+  const handleShareProfile = async () => {
+    const profileUrl = `${window.location.origin}/?view=user-profile&userId=${encodeURIComponent(
+      profileUser.id
+    )}`;
+    try {
+      if (navigator.share) {
+        await navigator.share({
+          title: `${profileUser.name} · ABSU Connect`,
+          text: `Connect with ${profileUser.name} on ABSU Connect.`,
+          url: profileUrl,
+        });
+        return;
+      }
+    } catch (err: any) {
+      if (err?.name === 'AbortError') return;
+    }
+
+    try {
+      await navigator.clipboard.writeText(profileUrl);
+      addToast('Profile link copied to clipboard.', 'success');
+    } catch {
+      addToast(`Profile link: ${profileUrl}`, 'info');
+    }
+  };
+
+  const handleConfirmAction = async () => {
+    if (!confirmModal) return;
+    setConfirmBusy(true);
+    try {
+      if (confirmModal.kind === 'unfriend') {
+        await removeFriend(confirmModal.target.id);
+      } else if (confirmModal.kind === 'block') {
+        await blockUser(confirmModal.target.id);
+      } else if (confirmModal.kind === 'unblock') {
+        await unblockUser(confirmModal.target.id);
+      }
+      setConfirmModal(null);
+    } finally {
+      setConfirmBusy(false);
+    }
+  };
+
+  const tabs: Array<{ id: ProfileTab; label: string; count?: number }> = [
+    { id: 'posts', label: 'Posts', count: userPosts.length },
+    { id: 'photos', label: 'Photos', count: profilePhotos.length },
+    { id: 'reels', label: 'Reels', count: profileReels.length },
+    { id: 'about', label: 'About' },
+    ...(isMe ? [{ id: 'saved' as const, label: 'Saved', count: mySavedPosts.length }] : []),
+  ];
 
   return (
-    <div className="flex flex-col gap-4">
-      {/* Back button if viewing another user */}
+    <div className="flex flex-col gap-4 pb-6">
       {isAnotherUser && (
         <button
+          type="button"
           onClick={goBack}
-          className="self-start flex items-center gap-2 px-3 py-1.5 rounded-xl bg-[var(--color-bg-card)] border border-[var(--color-border)] text-xs font-semibold text-[var(--color-text-secondary)] hover:text-[var(--color-text-primary)] transition-colors"
+          className="self-start min-h-[40px] flex items-center gap-2 px-3.5 py-1.5 rounded-xl bg-[var(--color-bg-card)] border border-[var(--color-border)] text-xs font-semibold text-[var(--color-text-secondary)] hover:text-[var(--color-text-primary)] transition-colors"
         >
           <ArrowLeft className="w-4 h-4" />
           <span>Back</span>
         </button>
       )}
 
-      {/* Profile Header Card */}
-      <div className="bg-[var(--color-bg-card)] border border-[var(--color-border)] rounded-2xl overflow-hidden shadow-sm transition-colors">
-        {/* Cover banner */}
-        <div className="h-28 sm:h-36 bg-gradient-to-r from-[var(--color-primary)] via-[var(--color-primary-hover)] to-[var(--color-primary-subtle)] relative">
-          <div className="absolute inset-0 opacity-15 bg-[radial-gradient(#fff_1px,transparent_1px)] [background-size:16px_16px]" />
-        </div>
+      {/* 1. Profile Header Card */}
+      <ProfileHeader
+        profileUser={profileUser}
+        isMe={isMe}
+        isOnline={isUserOnline(profileUser.id)}
+        isBlocked={isBlocked}
+        isSuperAdmin={isSuperAdmin}
+        isLegacyIncompleteProfile={isLegacyIncompleteProfile}
+        activeManagedPages={activeManagedPages}
+        friendsCount={friendsCountDisplay}
+        friendsPrivate={friendsPrivacyBlocked}
+        postsCount={userPosts.length}
+        reelsCount={profileReels.length}
+        mutualCount={mutualSummary.mutualCount}
+        incomingRequestId={incomingRequest?.id}
+        onEditProfile={() => setEditProfileModalOpen(true)}
+        onAddStory={() => setStoryModalOpen(true)}
+        onOpenPhotoModal={() => setPhotoModalOpen(true)}
+        onOpenLightbox={(url) => setImageLightboxUrl(url)}
+        onOpenFriends={() => {
+          if (isMe) {
+            navigateTo('friends');
+          } else {
+            setFriendsModalOpen(true);
+          }
+        }}
+        onSelectTab={(tab) => setActiveTab(tab)}
+        onOpenPageSelector={() => setPageSelectorOpen(true)}
+        onOpenAdminDashboard={openAdminDashboard}
+        onOpenCreatePage={() => setCreatePageModalOpen(true)}
+        onOpenSettings={() => navigateTo('settings')}
+        onShareProfile={handleShareProfile}
+        onOpenDeleteAccount={() => setDeleteModalOpen(true)}
+        onSendFriendRequest={() => sendFriendRequest(profileUser.id)}
+        onCancelFriendRequest={() => cancelFriendRequest(profileUser.id)}
+        onAcceptFriendRequest={(reqId) => acceptFriendRequest(reqId)}
+        onDeclineFriendRequest={(reqId) => declineFriendRequest(reqId)}
+        onRequestUnfriend={() => setConfirmModal({ kind: 'unfriend', target: profileUser })}
+        onMessageUser={() => startConversationWithUser(profileUser)}
+        onRequestBlockToggle={() =>
+          setConfirmModal({
+            kind: isBlocked ? 'unblock' : 'block',
+            target: profileUser,
+          })
+        }
+      />
 
-        {/* Profile Info */}
-        <div className="px-4 sm:px-6 pb-6 pt-0 relative">
-          {/* Avatar floating & actions wrapper */}
-          <div className="-mt-14 sm:-mt-16 mb-3 flex items-end justify-between flex-wrap gap-3">
-            <div className="relative">
-              <div className="w-24 h-24 sm:w-28 sm:h-28 rounded-full p-1 bg-[var(--color-bg-card)] shadow-md">
-                <Avatar
-                  src={profileUser.avatar}
-                  name={profileUser.name}
-                  size="xl"
-                  className="w-full h-full"
-                  showOnline={isMe || isUserOnline(profileUser.id)}
-                />
-              </div>
-              {isMe && (
-                <button
-                  type="button"
-                  onClick={() => setPhotoModalOpen(true)}
-                  className="absolute bottom-1 right-1 p-2 rounded-full bg-[var(--color-primary)] text-white shadow-md hover:opacity-90 active:scale-95 transition-all border-2 border-[var(--color-bg-card)]"
-                  title="Update profile picture"
-                  aria-label="Update profile picture"
-                >
-                  <Camera className="w-4 h-4" />
-                </button>
-              )}
-            </div>
+      {/* 2. Friends & Connections Preview */}
+      <ProfileFriendsPreview
+        friends={targetFriends}
+        mutualFriendIds={mutualFriendIds}
+        mutualCount={mutualSummary.mutualCount}
+        loading={loadingFriendsPreview}
+        privacyBlocked={friendsPrivacyBlocked}
+        privacyReason={friendsPrivacyReason}
+        isMe={isMe}
+        isOnline={isUserOnline}
+        onSelectFriend={(friendId) => navigateTo('user-profile', { userId: friendId })}
+        onSeeAll={() => {
+          if (isMe) {
+            navigateTo('friends');
+          } else {
+            setFriendsModalOpen(true);
+          }
+        }}
+        onFindFriends={() => navigateTo('friends')}
+      />
 
-            {/* Header Action Buttons */}
-            <div className="flex flex-wrap items-center gap-2 pt-2">
-              {isMe ? (
-                <>
-                  {activeManagedPages.length > 0 && (
-                    <button
-                      type="button"
-                      onClick={() => setPageSelectorOpen(true)}
-                      className="px-3.5 py-2 rounded-xl bg-[var(--color-primary-subtle)] text-[var(--color-primary)] hover:bg-[var(--color-primary)] hover:text-white text-xs font-bold shadow-xs flex items-center gap-1.5 transition-all active:scale-95 whitespace-nowrap"
-                      title="Switch to one of your managed Pages"
-                    >
-                      <ArrowRightLeft className="w-3.5 h-3.5" />
-                      <span>Switch to Page</span>
-                    </button>
-                  )}
-                  {isSuperAdmin && (
-                    <button
-                      onClick={openAdminDashboard}
-                      className="px-3.5 py-2 rounded-xl bg-gradient-to-r from-emerald-600 to-teal-600 hover:from-emerald-500 hover:to-teal-500 text-white text-xs font-bold shadow-sm flex items-center gap-1.5 transition-all active:scale-95 border border-emerald-400/30"
-                      title="Access Super Admin Dashboard"
-                    >
-                      <ShieldAlert className="w-3.5 h-3.5 text-white" />
-                      <span>Switch to Admin</span>
-                    </button>
-                  )}
-                  <button
-                    onClick={() => setEditProfileModalOpen(true)}
-                    className="px-4 py-2 rounded-xl bg-[var(--color-primary)] hover:bg-[var(--color-primary-hover)] text-white text-xs font-bold shadow-xs flex items-center gap-1.5 transition-all active:scale-95"
-                  >
-                    <Edit3 className="w-3.5 h-3.5" />
-                    <span>Edit Profile</span>
-                  </button>
-
-                  {/* Profile Three-Dot Menu (⋮) */}
-                  <div className="relative">
-                    <button
-                      onClick={() => setMenuOpen(!menuOpen)}
-                      className="p-2 rounded-xl border border-[var(--color-border)] text-[var(--color-text-secondary)] hover:text-[var(--color-text-primary)] transition-colors"
-                      aria-label="Profile actions menu"
-                      title="Profile actions"
-                    >
-                      <MoreVertical className="w-4 h-4" />
-                    </button>
-
-                    {menuOpen && (
-                      <div className="absolute right-0 top-11 w-52 bg-[var(--color-bg-card)] border border-[var(--color-border)] rounded-2xl shadow-xl py-1.5 z-40 animate-in fade-in zoom-in-95 duration-100">
-                        {isSuperAdmin && (
-                          <button
-                            onClick={() => {
-                              setMenuOpen(false);
-                              openAdminDashboard();
-                            }}
-                            className="w-full px-3.5 py-2.5 text-left text-xs font-bold text-emerald-600 dark:text-emerald-400 hover:bg-emerald-500/10 flex items-center gap-2.5 transition-colors"
-                          >
-                            <ShieldAlert className="w-4 h-4" />
-                            <span>Super Admin Dashboard</span>
-                          </button>
-                        )}
-                        <button
-                          onClick={() => {
-                            setMenuOpen(false);
-                            setCreatePageModalOpen(true);
-                          }}
-                          className="w-full px-3.5 py-2.5 text-left text-xs font-semibold text-[var(--color-text-primary)] hover:bg-[var(--color-bg-main)] flex items-center gap-2.5 transition-colors"
-                        >
-                          <Building2 className="w-4 h-4 text-[var(--color-primary)]" />
-                          <span>Create Page</span>
-                        </button>
-
-                        <button
-                          onClick={() => {
-                            setMenuOpen(false);
-                            navigateTo('settings');
-                          }}
-                          className="w-full px-3.5 py-2.5 text-left text-xs font-semibold text-[var(--color-text-primary)] hover:bg-[var(--color-bg-main)] flex items-center gap-2.5 transition-colors"
-                        >
-                          <Settings className="w-4 h-4 text-[var(--color-text-secondary)]" />
-                          <span>Settings</span>
-                        </button>
-
-                        <div className="my-1 border-t border-[var(--color-border)]" />
-
-                        <button
-                          onClick={() => {
-                            setMenuOpen(false);
-                            setDeleteModalOpen(true);
-                          }}
-                          className="w-full px-3.5 py-2.5 text-left text-xs font-semibold text-rose-600 dark:text-rose-400 hover:bg-rose-500/10 flex items-center gap-2.5 transition-colors"
-                        >
-                          <Trash2 className="w-4 h-4" />
-                          <span>Delete Account</span>
-                        </button>
-                      </div>
-                    )}
-                  </div>
-                </>
-              ) : (
-                <>
-                  {profileUser.relationshipState === 'friends' ? (
-                    <span className="px-3.5 py-2 rounded-xl bg-[var(--color-success)]/10 text-[var(--color-success)] text-xs font-bold flex items-center gap-1.5">
-                      <UserCheck className="w-4 h-4" />
-                      <span>Friends</span>
-                    </span>
-                  ) : profileUser.relationshipState === 'request_sent' ? (
-                    <button
-                      onClick={() => cancelFriendRequest(profileUser.id)}
-                      className="px-3.5 py-2 rounded-xl border border-[var(--color-border)] text-xs font-semibold text-[var(--color-text-secondary)] hover:text-[var(--color-error)]"
-                    >
-                      Cancel Request
-                    </button>
-                  ) : (
-                    <button
-                      onClick={() => sendFriendRequest(profileUser.id)}
-                      className="px-4 py-2 rounded-xl bg-[var(--color-primary)] hover:bg-[var(--color-primary-hover)] text-white text-xs font-bold shadow-xs flex items-center gap-1.5 transition-all active:scale-95"
-                    >
-                      <UserPlus className="w-4 h-4" />
-                      <span>Add Friend</span>
-                    </button>
-                  )}
-
-                  <button
-                    onClick={() => startConversationWithUser(profileUser)}
-                    className="px-4 py-2 rounded-xl bg-[var(--color-primary-subtle)] text-[var(--color-primary)] text-xs font-bold hover:bg-[var(--color-primary)] hover:text-white transition-colors flex items-center gap-1.5"
-                  >
-                    <MessageSquare className="w-4 h-4" />
-                    <span>Message</span>
-                  </button>
-                </>
-              )}
-            </div>
-          </div>
-
-          {/* Name & Title */}
-          <div>
-            <div className="flex items-center gap-1.5">
-              <h1 className="text-xl sm:text-2xl font-extrabold text-[var(--color-text-primary)]">
-                {profileUser.name}
-              </h1>
-            </div>
-            <p className="text-xs font-semibold text-[var(--color-text-secondary)] mt-0.5">
-              {profileUser.handle} · {profileUser.level}
-            </p>
-          </div>
-
-          {/* Bio */}
-          <p className="text-xs sm:text-sm text-[var(--color-text-primary)] mt-3 leading-relaxed max-w-2xl whitespace-pre-line">
-            <LinkifiedText text={profileUser.bio} />
-          </p>
-
-          {/* Academic & Campus Metadata */}
-          <div className="flex flex-wrap items-center gap-y-2 gap-x-4 mt-3 pt-3 border-t border-[var(--color-border)] text-xs text-[var(--color-text-secondary)]">
-            <div className="flex items-center gap-1.5">
-              <GraduationCap className="w-4 h-4 text-[var(--color-primary)] shrink-0" />
-              <span>{profileUser.department}</span>
-            </div>
-            <div className="flex items-center gap-1.5">
-              <BookOpen className="w-4 h-4 text-[var(--color-primary)] shrink-0" />
-              <span>{profileUser.faculty}</span>
-            </div>
-            <div className="flex items-center gap-1.5">
-              <MapPin className="w-4 h-4 text-[var(--color-primary)] shrink-0" />
-              <span>{profileUser.campus}</span>
-            </div>
-          </div>
-
-          {/* Stats Bar */}
-          <div className="flex items-center gap-6 mt-4 pt-3 border-t border-[var(--color-border)] text-xs">
+      {/* 3. Content Navigation Tabs */}
+      <nav
+        aria-label="Profile sections"
+        className="bg-[var(--color-bg-card)] border border-[var(--color-border)] rounded-2xl px-2 sm:px-4 shadow-sm flex items-center overflow-x-auto no-scrollbar"
+      >
+        {tabs.map((tab) => {
+          const isActive = activeTab === tab.id;
+          return (
             <button
-              onClick={() => setFriendsModalOpen(true)}
-              className="flex items-baseline gap-1 text-left group hover:opacity-85 transition-opacity focus:outline-none"
-              title="View accepted friends"
+              key={tab.id}
               type="button"
-            >
-              <span className="font-extrabold text-sm text-[var(--color-text-primary)] group-hover:text-[var(--color-primary)] transition-colors mr-1 tabular-nums">
-                {friendsCount}
-              </span>
-              <span className="text-[var(--color-text-secondary)] group-hover:text-[var(--color-primary)] transition-colors font-medium">Friends</span>
-            </button>
-            <div>
-              <span className="font-extrabold text-sm text-[var(--color-text-primary)] mr-1 tabular-nums">
-                {userPosts.length}
-              </span>
-              <span className="text-[var(--color-text-secondary)] font-medium">Posts</span>
-            </div>
-          </div>
-
-          {/* Interests */}
-          <div className="flex flex-wrap gap-1.5 mt-3">
-            {profileUser.interests.map((interest) => (
-              <span
-                key={interest}
-                className="text-[11px] font-semibold px-2.5 py-1 rounded-lg bg-[var(--color-bg-main)] text-[var(--color-text-secondary)] border border-[var(--color-border)]"
-              >
-                #{interest}
-              </span>
-            ))}
-          </div>
-        </div>
-
-        {/* Tabs: Posts / Saved (own profile) / About */}
-        <div className="flex border-t border-[var(--color-border)] bg-[var(--color-bg-main)] px-4 overflow-x-auto no-scrollbar">
-          <button
-            type="button"
-            onClick={() => setActiveTab('posts')}
-            className={`min-h-[44px] py-3 px-4 text-xs font-bold border-b-2 transition-colors whitespace-nowrap shrink-0 ${
-              activeTab === 'posts'
-                ? 'border-[var(--color-primary)] text-[var(--color-primary)]'
-                : 'border-transparent text-[var(--color-text-secondary)] hover:text-[var(--color-text-primary)]'
-            }`}
-          >
-            Posts ({userPosts.length})
-          </button>
-          {isMe && (
-            <button
-              type="button"
-              onClick={() => setActiveTab('saved')}
-              className={`min-h-[44px] py-3 px-4 text-xs font-bold border-b-2 transition-colors whitespace-nowrap shrink-0 flex items-center gap-1.5 ${
-                activeTab === 'saved'
+              onClick={() => setActiveTab(tab.id)}
+              className={`min-h-[44px] py-3 px-3.5 sm:px-4 text-xs font-bold border-b-2 transition-colors whitespace-nowrap shrink-0 flex items-center gap-1.5 ${
+                isActive
                   ? 'border-[var(--color-primary)] text-[var(--color-primary)]'
                   : 'border-transparent text-[var(--color-text-secondary)] hover:text-[var(--color-text-primary)]'
               }`}
             >
-              <Bookmark className="w-3.5 h-3.5" />
-              <span>Saved{mySavedPosts.length > 0 ? ` (${mySavedPosts.length})` : ''}</span>
+              <span>{tab.label}</span>
+              {typeof tab.count === 'number' && tab.count > 0 && (
+                <span className="text-[11px] font-semibold opacity-75 tabular-nums">
+                  {tab.count}
+                </span>
+              )}
             </button>
-          )}
-          <button
-            type="button"
-            onClick={() => setActiveTab('about')}
-            className={`min-h-[44px] py-3 px-4 text-xs font-bold border-b-2 transition-colors whitespace-nowrap shrink-0 ${
-              activeTab === 'about'
-                ? 'border-[var(--color-primary)] text-[var(--color-primary)]'
-                : 'border-transparent text-[var(--color-text-secondary)] hover:text-[var(--color-text-primary)]'
-            }`}
-          >
-            About & Academic Info
-          </button>
-        </div>
-      </div>
+          );
+        })}
+      </nav>
 
-      {/* Tab Content */}
+      {/* 4. Active Tab Content */}
       {activeTab === 'posts' && (
         <div className="flex flex-col gap-4">
-          {userPosts.length === 0 ? (
+          {isMe && <PostComposer />}
+
+          {loadingUserPosts && userPosts.length === 0 ? (
+            <div className="p-10 flex flex-col items-center justify-center gap-2 bg-[var(--color-bg-card)] border border-[var(--color-border)] rounded-2xl">
+              <Loader2 className="w-6 h-6 animate-spin text-[var(--color-primary)]" />
+              <p className="text-xs text-[var(--color-text-secondary)]">Loading posts...</p>
+            </div>
+          ) : userPosts.length === 0 ? (
             <div className="p-8 text-center bg-[var(--color-bg-card)] border border-[var(--color-border)] rounded-2xl">
               <p className="text-sm font-bold text-[var(--color-text-primary)]">No posts yet</p>
               <p className="text-xs text-[var(--color-text-secondary)] mt-1">
-                {isMe ? 'Share your first campus update from the Home feed.' : `${profileUser.name} hasn't shared any posts yet.`}
+                {isMe
+                  ? 'Share your first campus update right above.'
+                  : `${profileUser.name} hasn't shared any posts yet.`}
               </p>
             </div>
           ) : (
             userPosts.map((post) => <PostCard key={post.id} post={post} />)
           )}
         </div>
+      )}
+
+      {activeTab === 'photos' && (
+        <section className="bg-[var(--color-bg-card)] border border-[var(--color-border)] rounded-2xl p-4 sm:p-5 shadow-sm">
+          <div className="flex items-center justify-between gap-2 mb-3.5">
+            <div>
+              <h2 className="text-sm font-extrabold text-[var(--color-text-primary)]">Photos</h2>
+              <p className="text-xs text-[var(--color-text-secondary)] mt-0.5 tabular-nums">
+                {profilePhotos.length} {profilePhotos.length === 1 ? 'photo' : 'photos'} from posts
+              </p>
+            </div>
+          </div>
+
+          {profilePhotos.length === 0 ? (
+            <div className="py-10 px-4 text-center flex flex-col items-center gap-2.5 bg-[var(--color-bg-main)] rounded-xl">
+              <ImageIcon className="w-8 h-8 text-[var(--color-text-secondary)] opacity-45" />
+              <p className="text-sm font-bold text-[var(--color-text-primary)]">No photos yet</p>
+              <p className="text-xs text-[var(--color-text-secondary)] max-w-xs">
+                {isMe
+                  ? 'Photos you attach to posts will automatically appear in your gallery.'
+                  : `${profileUser.name} hasn't posted any photos yet.`}
+              </p>
+            </div>
+          ) : (
+            <div className="grid grid-cols-3 gap-1.5 sm:gap-2">
+              {profilePhotos.map((photo) => (
+                <button
+                  key={photo.id}
+                  type="button"
+                  onClick={() => setImageLightboxUrl(photo.url)}
+                  className="aspect-square rounded-xl overflow-hidden bg-[var(--color-bg-main)] group focus:outline-none focus:ring-2 focus:ring-[var(--color-primary)]"
+                  aria-label={photo.caption ? `View photo: ${photo.caption}` : 'View photo'}
+                >
+                  <img
+                    src={photo.url}
+                    alt={photo.caption || `${profileUser.name} photo`}
+                    loading="lazy"
+                    className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-200"
+                  />
+                </button>
+              ))}
+            </div>
+          )}
+        </section>
+      )}
+
+      {activeTab === 'reels' && (
+        <section className="bg-[var(--color-bg-card)] border border-[var(--color-border)] rounded-2xl p-4 sm:p-5 shadow-sm">
+          <div className="flex items-center justify-between gap-2 mb-3.5">
+            <div>
+              <h2 className="text-sm font-extrabold text-[var(--color-text-primary)]">Reels</h2>
+              <p className="text-xs text-[var(--color-text-secondary)] mt-0.5 tabular-nums">
+                {profileReels.length} {profileReels.length === 1 ? 'video reel' : 'video reels'}
+              </p>
+            </div>
+          </div>
+
+          {profileReels.length === 0 ? (
+            <div className="py-10 px-4 text-center flex flex-col items-center gap-2.5 bg-[var(--color-bg-main)] rounded-xl">
+              <ReelsIcon className="w-8 h-8 text-[var(--color-text-secondary)] opacity-45" />
+              <p className="text-sm font-bold text-[var(--color-text-primary)]">No Reels yet</p>
+              <p className="text-xs text-[var(--color-text-secondary)] max-w-xs">
+                {isMe
+                  ? 'Short videos you publish appear here and in the shared ABSU Reels feed.'
+                  : `${profileUser.name} hasn't shared any Reels yet.`}
+              </p>
+              <button
+                type="button"
+                onClick={() => navigateTo('reels')}
+                className="mt-1 min-h-[40px] px-4 rounded-xl bg-[var(--color-primary)] hover:bg-[var(--color-primary-hover)] text-white text-xs font-bold flex items-center gap-1.5 transition-colors"
+              >
+                <ReelsIcon className="w-3.5 h-3.5" />
+                <span>Explore Reels</span>
+              </button>
+            </div>
+          ) : (
+            <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5">
+              {profileReels.map((reel) => {
+                const videoSrc =
+                  reel.mediaUrl ||
+                  reel.mediaItems?.find((m) => m.kind === 'video')?.secure_url ||
+                  '';
+
+                return (
+                  <button
+                    key={reel.id}
+                    type="button"
+                    onClick={() => navigateTo('reels', { postId: reel.id })}
+                    className="aspect-[9/14] rounded-xl overflow-hidden bg-slate-950 relative group text-left focus:outline-none focus:ring-2 focus:ring-[var(--color-primary)]"
+                  >
+                    {videoSrc ? (
+                      <video
+                        src={videoSrc}
+                        muted
+                        playsInline
+                        preload="metadata"
+                        className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300"
+                      />
+                    ) : (
+                      <div className="w-full h-full flex items-center justify-center bg-slate-900 text-slate-400">
+                        <ReelsIcon className="w-7 h-7" />
+                      </div>
+                    )}
+
+                    <div className="absolute inset-0 bg-gradient-to-t from-black/75 via-black/15 to-transparent pointer-events-none" />
+
+                    <div className="absolute top-2.5 right-2.5 w-8 h-8 rounded-full bg-black/55 text-white flex items-center justify-center backdrop-blur-xs">
+                      <Play className="w-3.5 h-3.5 fill-white ml-0.5" />
+                    </div>
+
+                    <div className="absolute inset-x-2.5 bottom-2.5 text-white">
+                      {reel.content?.trim() && (
+                        <p className="text-[11px] font-semibold line-clamp-2 leading-snug mb-1">
+                          {reel.content.trim()}
+                        </p>
+                      )}
+                      <span className="inline-flex items-center gap-1 text-[10px] font-bold text-white/85 tabular-nums">
+                        <Heart className="w-3 h-3" />
+                        <span>{reel.likesCount}</span>
+                      </span>
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+          )}
+        </section>
+      )}
+
+      {activeTab === 'about' && (
+        <ProfileAboutSection
+          profileUser={profileUser}
+          isMe={isMe}
+          profileAudience={profileAudience}
+          onEditProfile={() => setEditProfileModalOpen(true)}
+        />
       )}
 
       {isMe && activeTab === 'saved' && (
@@ -594,7 +749,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({ isAnotherUser = false 
               <button
                 type="button"
                 onClick={() => setSavedFilter('all')}
-                className={`min-h-[38px] px-3.5 rounded-xl text-xs font-bold transition-colors ${
+                className={`min-h-[38px] px-3.5 rounded-xl text-xs font-bold transition-colors whitespace-nowrap ${
                   savedFilter === 'all'
                     ? 'bg-[var(--color-primary)] text-white'
                     : 'text-[var(--color-text-secondary)] hover:text-[var(--color-text-primary)]'
@@ -605,7 +760,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({ isAnotherUser = false 
               <button
                 type="button"
                 onClick={() => setSavedFilter('reels')}
-                className={`min-h-[38px] px-3.5 rounded-xl text-xs font-bold transition-colors flex items-center gap-1.5 ${
+                className={`min-h-[38px] px-3.5 rounded-xl text-xs font-bold transition-colors flex items-center gap-1.5 whitespace-nowrap ${
                   savedFilter === 'reels'
                     ? 'bg-[var(--color-primary)] text-white'
                     : 'text-[var(--color-text-secondary)] hover:text-[var(--color-text-primary)]'
@@ -683,59 +838,6 @@ export const ProfileView: React.FC<ProfileViewProps> = ({ isAnotherUser = false 
         </div>
       )}
 
-      {activeTab === 'about' && (
-        <div className="bg-[var(--color-bg-card)] border border-[var(--color-border)] rounded-2xl p-5 shadow-sm flex flex-col gap-4 text-xs">
-          <div>
-            <h3 className="text-sm font-bold text-[var(--color-text-primary)] mb-2">
-              Academic Background
-            </h3>
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-              <div className="p-3 rounded-xl bg-[var(--color-bg-main)] border border-[var(--color-border)]">
-                <span className="text-[10px] uppercase font-bold text-[var(--color-text-secondary)]">
-                  Department
-                </span>
-                <p className="font-semibold text-sm text-[var(--color-text-primary)] mt-0.5">
-                  {profileUser.department}
-                </p>
-              </div>
-              <div className="p-3 rounded-xl bg-[var(--color-bg-main)] border border-[var(--color-border)]">
-                <span className="text-[10px] uppercase font-bold text-[var(--color-text-secondary)]">
-                  Faculty
-                </span>
-                <p className="font-semibold text-sm text-[var(--color-text-primary)] mt-0.5">
-                  {profileUser.faculty}
-                </p>
-              </div>
-              <div className="p-3 rounded-xl bg-[var(--color-bg-main)] border border-[var(--color-border)]">
-                <span className="text-[10px] uppercase font-bold text-[var(--color-text-secondary)]">
-                  Level
-                </span>
-                <p className="font-semibold text-sm text-[var(--color-text-primary)] mt-0.5">
-                  {profileUser.level}
-                </p>
-              </div>
-              <div className="p-3 rounded-xl bg-[var(--color-bg-main)] border border-[var(--color-border)]">
-                <span className="text-[10px] uppercase font-bold text-[var(--color-text-secondary)]">
-                  Campus Location
-                </span>
-                <p className="font-semibold text-sm text-[var(--color-text-primary)] mt-0.5">
-                  {profileUser.campus}
-                </p>
-              </div>
-            </div>
-          </div>
-
-          <div className="pt-3 border-t border-[var(--color-border)]">
-            <h3 className="text-sm font-bold text-[var(--color-text-primary)] mb-2">
-              Community Notice
-            </h3>
-            <p className="text-[var(--color-text-secondary)] leading-relaxed">
-              Student profile information on ABSU Connect is designed for friendship, study collaboration, and campus interaction. Always adhere to Abia State University community guidelines.
-            </p>
-          </div>
-        </div>
-      )}
-
       {/* Friends List Modal */}
       <UserFriendsModal
         isOpen={friendsModalOpen}
@@ -743,11 +845,26 @@ export const ProfileView: React.FC<ProfileViewProps> = ({ isAnotherUser = false 
         targetUser={profileUser}
       />
 
-      {/* Separate Profile Photo Picker & Upload Modal */}
+      {/* Profile Photo Modal */}
       <ProfilePhotoModal
         isOpen={photoModalOpen}
         onClose={() => setPhotoModalOpen(false)}
       />
+
+      {/* Create Story Modal (Add to Story action) */}
+      {isMe && (
+        <CreateStoryModal
+          isOpen={storyModalOpen}
+          onClose={() => setStoryModalOpen(false)}
+          userId={currentUser.id}
+          onStoryCreated={() => {
+            window.dispatchEvent(new CustomEvent('absu:refresh-home'));
+          }}
+          onShowToast={(msg, type) =>
+            addToast(msg, type === 'error' ? 'warning' : type || 'info')
+          }
+        />
+      )}
 
       {/* Create Campus Page Modal */}
       <CreatePageModal
@@ -840,6 +957,71 @@ export const ProfileView: React.FC<ProfileViewProps> = ({ isAnotherUser = false 
         </div>
       )}
 
+      {/* Unfriend / Block Student Confirmation Modal */}
+      {confirmModal && (
+        <div
+          className="fixed inset-0 z-50 bg-black/70 backdrop-blur-xs flex items-center justify-center p-4"
+          onClick={() => !confirmBusy && setConfirmModal(null)}
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="w-full max-w-sm bg-[var(--color-bg-card)] border border-[var(--color-border)] rounded-2xl p-5 shadow-2xl space-y-4"
+          >
+            <div className="flex items-center gap-3">
+              <div className="w-10 h-10 rounded-full bg-rose-500/10 text-rose-500 flex items-center justify-center shrink-0">
+                {confirmModal.kind === 'unfriend' ? (
+                  <UserMinus className="w-5 h-5" />
+                ) : (
+                  <ShieldBan className="w-5 h-5" />
+                )}
+              </div>
+              <div>
+                <h3 className="text-sm font-extrabold text-[var(--color-text-primary)]">
+                  {confirmModal.kind === 'unfriend'
+                    ? `Unfriend ${confirmModal.target.name}?`
+                    : confirmModal.kind === 'block'
+                    ? `Block ${confirmModal.target.name}?`
+                    : `Unblock ${confirmModal.target.name}?`}
+                </h3>
+                <p className="text-xs text-[var(--color-text-secondary)] mt-0.5">
+                  {confirmModal.kind === 'unfriend'
+                    ? 'They will be removed from your ABSU Connect friends list.'
+                    : confirmModal.kind === 'block'
+                    ? 'They will no longer appear in your feed or be able to message you.'
+                    : 'They will be able to interact with you on ABSU Connect again.'}
+                </p>
+              </div>
+            </div>
+
+            <div className="flex items-center justify-end gap-2 pt-1">
+              <button
+                type="button"
+                disabled={confirmBusy}
+                onClick={() => setConfirmModal(null)}
+                className="min-h-[40px] px-4 py-2 rounded-xl text-xs font-semibold text-[var(--color-text-secondary)] hover:text-[var(--color-text-primary)]"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={confirmBusy}
+                onClick={handleConfirmAction}
+                className="min-h-[40px] px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold flex items-center gap-1.5 disabled:opacity-50"
+              >
+                {confirmBusy && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                <span>
+                  {confirmModal.kind === 'unfriend'
+                    ? 'Unfriend'
+                    : confirmModal.kind === 'block'
+                    ? 'Block'
+                    : 'Unblock'}
+                </span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* Delete Account Confirmation Modal */}
       {deleteModalOpen && (
         <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/80 backdrop-blur-xs">
@@ -852,12 +1034,15 @@ export const ProfileView: React.FC<ProfileViewProps> = ({ isAnotherUser = false 
                 <h3 className="text-base font-extrabold text-red-600 dark:text-red-400">
                   Delete Account Permanently?
                 </h3>
-                <p className="text-xs text-[var(--color-text-secondary)]">This action cannot be undone.</p>
+                <p className="text-xs text-[var(--color-text-secondary)]">
+                  This action cannot be undone.
+                </p>
               </div>
             </div>
 
             <p className="text-xs text-[var(--color-text-secondary)] leading-relaxed">
-              All your student profile details, posts, messages, and campus friendships will be permanently purged. To confirm, type <strong className="text-red-500 font-mono">DELETE</strong> below:
+              All your student profile details, posts, messages, and campus friendships will be permanently purged. To confirm, type{' '}
+              <strong className="text-red-500 font-mono">DELETE</strong> below:
             </p>
 
             <input
@@ -890,12 +1075,18 @@ export const ProfileView: React.FC<ProfileViewProps> = ({ isAnotherUser = false 
                 onClick={async () => {
                   setIsDeletingAccount(true);
                   try {
-                    const { error } = await supabase.from('profiles').delete().eq('id', currentUser.id);
+                    const { error } = await supabase
+                      .from('profiles')
+                      .delete()
+                      .eq('id', currentUser.id);
                     if (error) throw error;
                     addToast('Your ABSU Connect account has been deleted.', 'info');
                     await signOut();
                   } catch (err: any) {
-                    addToast(err?.message || 'Could not delete account. Please try again.', 'warning');
+                    addToast(
+                      err?.message || 'Could not delete account. Please try again.',
+                      'warning'
+                    );
                   } finally {
                     setIsDeletingAccount(false);
                   }

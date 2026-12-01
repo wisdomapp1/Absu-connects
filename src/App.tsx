@@ -23,7 +23,14 @@ import { ActiveCallOverlay } from './components/calls/ActiveCallOverlay.tsx';
 import { CreatePageModal } from './components/pages/CreatePageModal.tsx';
 
 const AppContent: React.FC = () => {
-  const { session, user, authView, loading } = useAuth();
+  const {
+    session,
+    user,
+    authView,
+    loading,
+    requiresMandatoryProfileSetup,
+    onboardingStage,
+  } = useAuth();
   const {
     activeIdentity,
     isSuperAdmin,
@@ -56,18 +63,21 @@ const AppContent: React.FC = () => {
     if (authView === 'signup') return <SignUpView />;
     if (authView === 'forgot-password') return <ForgotPasswordView />;
     if (authView === 'reset-password') return <ResetPasswordView />;
-    if (authView === 'profile-setup') return <ProfileSetupView />;
     return <SignInView />;
   }
 
-  // 3. Post-Registration Profile Onboarding
-  if (authView === 'profile-setup') {
-    return <ProfileSetupView />;
-  }
-
-  // 4. Recovery Route while authenticated
+  // 3. Recovery Route while authenticated
   if (authView === 'reset-password') {
     return <ResetPasswordView />;
+  }
+
+  // 4. Mandatory Basic Setup & Stage 2 Optional Enhancement Guard
+  if (
+    requiresMandatoryProfileSetup ||
+    authView === 'profile-setup' ||
+    onboardingStage === 'optional'
+  ) {
+    return <ProfileSetupView />;
   }
 
   // 5. Dedicated Full-Screen Super Admin Dashboard

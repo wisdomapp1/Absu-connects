@@ -1,4 +1,5 @@
 import { supabase } from './supabase.ts';
+import { fetchOptionalApi } from './realtimeScaling.ts';
 import type { CampusEvent, CreateEventInput, EventResponse, EventParticipant } from '../types/events.ts';
 import { safeStorage } from '../utils/safeStorage.ts';
 import { uploadEventFlyerToStorage } from './storageService.ts';
@@ -117,7 +118,7 @@ export async function fetchCampusEvents(params?: {
     if (params?.tab) qs.set('tab', params.tab);
 
     const headers = await getAuthHeaders(false);
-    const res = await fetch(`/api/events?${qs.toString()}`, { headers }).catch(() => null);
+    const res = await fetchOptionalApi(`/api/events?${qs.toString()}`, { headers });
     const json = res?.ok ? await parseApiJson(res) : null;
     if (json?.success && Array.isArray(json.events)) {
       return json.events;
@@ -219,9 +220,7 @@ export async function fetchEventById(
   try {
     const qs = userId ? `?userId=${encodeURIComponent(userId)}` : '';
     const headers = await getAuthHeaders(false);
-    const res = await fetch(`/api/events/${encodeURIComponent(eventId)}${qs}`, { headers }).catch(
-      () => null
-    );
+    const res = await fetchOptionalApi(`/api/events/${encodeURIComponent(eventId)}${qs}`, { headers });
     const json = res?.ok ? await parseApiJson(res) : null;
     if (json?.success && json.event) return json.event;
   } catch {
@@ -286,11 +285,11 @@ export async function createCampusEvent(
     }
 
     const headers = await getAuthHeaders(true);
-    const res = await fetch('/api/events', {
+    const res = await fetchOptionalApi('/api/events', {
       method: 'POST',
       headers,
       body: JSON.stringify({ ...input, posterUrl, organizerId }),
-    }).catch(() => null);
+    });
 
     const json = await parseApiJson(res);
     if (res && json) {
@@ -360,11 +359,11 @@ export async function respondToEvent(
 ): Promise<{ success: boolean; interestedCount: number; goingCount: number; error?: string }> {
   try {
     const headers = await getAuthHeaders(true);
-    const res = await fetch(`/api/events/${encodeURIComponent(eventId)}/respond`, {
+    const res = await fetchOptionalApi(`/api/events/${encodeURIComponent(eventId)}/respond`, {
       method: 'POST',
       headers,
       body: JSON.stringify({ userId, response }),
-    }).catch(() => null);
+    });
 
     const json = await parseApiJson(res);
     if (res && json) {
@@ -423,11 +422,11 @@ export async function toggleSaveEvent(
 ): Promise<{ success: boolean; error?: string }> {
   try {
     const headers = await getAuthHeaders(true);
-    const res = await fetch(`/api/events/${encodeURIComponent(eventId)}/save`, {
+    const res = await fetchOptionalApi(`/api/events/${encodeURIComponent(eventId)}/save`, {
       method: 'POST',
       headers,
       body: JSON.stringify({ userId, isSaved }),
-    }).catch(() => null);
+    });
 
     const json = await parseApiJson(res);
     if (res && json) {
@@ -461,11 +460,11 @@ export async function cancelCampusEvent(
 ): Promise<{ success: boolean; error?: string }> {
   try {
     const headers = await getAuthHeaders(true);
-    const res = await fetch(`/api/events/${encodeURIComponent(eventId)}/cancel`, {
+    const res = await fetchOptionalApi(`/api/events/${encodeURIComponent(eventId)}/cancel`, {
       method: 'POST',
       headers,
       body: JSON.stringify({ organizerId }),
-    }).catch(() => null);
+    });
 
     const json = await parseApiJson(res);
     if (res && json) {
@@ -492,11 +491,11 @@ export async function editCampusEvent(
 ): Promise<{ success: boolean; event?: CampusEvent; error?: string }> {
   try {
     const headers = await getAuthHeaders(true);
-    const res = await fetch(`/api/events/${encodeURIComponent(eventId)}`, {
+    const res = await fetchOptionalApi(`/api/events/${encodeURIComponent(eventId)}`, {
       method: 'PUT',
       headers,
       body: JSON.stringify({ ...input, organizerId }),
-    }).catch(() => null);
+    });
 
     const json = await parseApiJson(res);
     if (res && json) {
@@ -540,9 +539,9 @@ export async function editCampusEvent(
 export async function fetchEventParticipants(eventId: string): Promise<EventParticipant[]> {
   try {
     const headers = await getAuthHeaders(false);
-    const res = await fetch(`/api/events/${encodeURIComponent(eventId)}/participants`, {
+    const res = await fetchOptionalApi(`/api/events/${encodeURIComponent(eventId)}/participants`, {
       headers,
-    }).catch(() => null);
+    });
     const json = res?.ok ? await parseApiJson(res) : null;
     if (json?.success && Array.isArray(json.participants)) {
       return json.participants;
@@ -602,10 +601,10 @@ export async function fetchOrganizerDashboard(organizerId: string): Promise<{
   }
   try {
     const headers = await getAuthHeaders(false);
-    const res = await fetch(
+    const res = await fetchOptionalApi(
       `/api/events/organizer/dashboard?organizerId=${encodeURIComponent(organizerId)}`,
       { headers }
-    ).catch(() => null);
+    );
     const json = res?.ok ? await parseApiJson(res) : null;
     if (json?.success) {
       return {
@@ -651,11 +650,11 @@ export async function deleteCampusEvent(
 ): Promise<{ success: boolean; error?: string }> {
   try {
     const headers = await getAuthHeaders(true);
-    const res = await fetch(`/api/events/${encodeURIComponent(eventId)}`, {
+    const res = await fetchOptionalApi(`/api/events/${encodeURIComponent(eventId)}`, {
       method: 'DELETE',
       headers,
       body: JSON.stringify({ userId }),
-    }).catch(() => null);
+    });
 
     const json = await parseApiJson(res);
     if (res && json) {

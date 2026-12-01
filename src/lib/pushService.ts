@@ -6,6 +6,7 @@
 
 import { safeStorage } from '../utils/safeStorage.ts';
 import { supabase } from './supabase.ts';
+import { fetchOptionalApi } from './realtimeScaling.ts';
 import {
   isNativeAndroidApp,
   requestAndroidNotificationPermission,
@@ -118,8 +119,9 @@ export async function fetchVapidPublicKey(): Promise<string> {
     const controller = new AbortController();
     const timeoutId = setTimeout(() => controller.abort(), 3000);
 
-    const res = await fetch('/api/push/public-key', { signal: controller.signal })
-      .catch(() => fetch('/api/notifications/vapid-public-key', { signal: controller.signal }));
+    const res =
+      (await fetchOptionalApi('/api/push/public-key', { signal: controller.signal })) ??
+      (await fetchOptionalApi('/api/notifications/vapid-public-key', { signal: controller.signal }));
     clearTimeout(timeoutId);
 
     if (res && res.ok) {
@@ -334,7 +336,7 @@ export async function subscribeUserToPush(userId: string): Promise<{
           const subJson = subscription.toJSON();
 
           // Sync with server if available
-          fetch('/api/push/subscribe', {
+          fetchOptionalApi('/api/push/subscribe', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({
@@ -419,7 +421,7 @@ export async function unsubscribeUserFromPush(userId: string): Promise<boolean> 
       if (registration && registration.pushManager) {
         const subscription = await registration.pushManager.getSubscription().catch(() => null);
         if (subscription) {
-          await fetch('/api/push/unsubscribe', {
+          await fetchOptionalApi('/api/push/unsubscribe', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({
@@ -448,7 +450,7 @@ export async function checkPushSubscriptionStatus(userId: string): Promise<{
   count: number;
 }> {
   try {
-    const res = await fetch(`/api/push/status/${encodeURIComponent(userId)}`).catch(() => null);
+    const res = await fetchOptionalApi(`/api/push/status/${encodeURIComponent(userId)}`);
     const ct = (res?.headers.get('content-type') || '').toLowerCase();
     if (res && res.ok && ct.includes('application/json')) {
       const data = await res.json().catch(() => null);
@@ -531,7 +533,7 @@ export async function sendPrivacySafePush(params: {
         break;
     }
 
-    const res = await fetch('/api/push/send', {
+    const res = await fetchOptionalApi('/api/push/send', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -545,7 +547,7 @@ export async function sendPrivacySafePush(params: {
       }),
     });
 
-    return res.ok;
+    return Boolean(res?.ok);
   } catch {
     return false;
   }
@@ -570,11 +572,11 @@ export async function sendTestNotification(userId: string, userName?: string): P
       headers.Authorization = `Bearer ${token}`;
     }
 
-    const res = await fetch('/api/notifications/send-test', {
+    const res = await fetchOptionalApi('/api/notifications/send-test', {
       method: 'POST',
       headers,
       body: JSON.stringify({ userId, userName }),
-    }).catch(() => null);
+    });
 
     const ct = (res?.headers.get('content-type') || '').toLowerCase();
     if (res && res.ok && ct.includes('application/json')) {

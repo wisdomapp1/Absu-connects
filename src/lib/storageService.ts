@@ -991,30 +991,41 @@ export async function batchResolveChatAttachmentSignedUrls(
 }
 
 /**
- * Upload a student profile avatar to 'profile-avatars' bucket
+ * Upload a student profile avatar or cover photo to 'profile-avatars' bucket
  */
 export async function uploadProfileAvatarToStorage(
   userId: string,
-  file: File
+  file: File,
+  options?: {
+    assetKind?: 'avatar' | 'cover';
+    onProgress?: (percent: number, label?: string) => void;
+  }
 ): Promise<StorageUploadResult> {
-  const validation = validateImageFile({ type: file.type, size: file.size });
+  const assetKind = options?.assetKind === 'cover' ? 'cover' : 'avatar';
+  const onProgress = options?.onProgress;
+
+  const validation = validateImageFile({ type: file.type, size: file.size, name: file.name });
   if (!validation.valid) {
     return { success: false, error: validation.error || 'Invalid image file.' };
   }
 
   // Enforce 10MB limit for profile-avatars bucket
   if (file.size > 10 * 1024 * 1024) {
-    return { success: false, error: 'Avatar file size must be less than 10 MB.' };
+    return {
+      success: false,
+      error: `${assetKind === 'cover' ? 'Cover photo' : 'Avatar'} file size must be less than 10 MB.`,
+    };
   }
 
   try {
+    onProgress?.(10, 'Verifying session...');
     // 1. Verify active Supabase session and ensure scoped path matches authenticated user
     const session = await getActiveUploadSession();
     const effectiveUserId = session?.user?.id || userId;
     if (!effectiveUserId) {
       return {
         success: false,
-        error: 'Please sign in to upload your profile picture.',
+        error: 'Please sign in to upload your photo.',
       };
     }
 
@@ -1023,9 +1034,10 @@ export async function uploadProfileAvatarToStorage(
       ? fileExt
       : 'jpg';
     const uniqueId = `${Date.now()}_${Math.random().toString(36).substring(2, 8)}`;
-    const fileName = `${uniqueId}_avatar.${cleanExt}`;
+    const fileName = `${uniqueId}_${assetKind}.${cleanExt}`;
     const filePath = `${effectiveUserId}/${fileName}`;
 
+    onProgress?.(35, 'Preparing image...');
     // Read bytes immediately into in-memory ArrayBuffer
     const fileBuffer = await readFileAsArrayBuffer(file);
 
@@ -1044,6 +1056,7 @@ export async function uploadProfileAvatarToStorage(
     let uploadSuccess = false;
     let uploadErrMsg = '';
 
+    onProgress?.(65, `Uploading ${assetKind === 'cover' ? 'cover photo' : 'profile picture'}...`);
     // Primary attempt: Direct binary upload with upsert: false (prevents triggering missing UPDATE RLS policy)
     try {
       const { error: directError } = await supabase.storage
@@ -1058,16 +1071,17 @@ export async function uploadProfileAvatarToStorage(
         uploadSuccess = true;
       } else {
         uploadErrMsg = directError.message;
-        console.warn('[Storage Error] Direct avatar upload notice:', directError.message);
+        console.warn(`[Storage Error] Direct ${assetKind} upload notice:`, directError.message);
       }
     } catch (directCatch: unknown) {
       uploadErrMsg = directCatch instanceof Error ? directCatch.message : 'Network error';
-      console.warn('[Storage Error] Direct avatar upload exception:', uploadErrMsg);
+      console.warn(`[Storage Error] Direct ${assetKind} upload exception:`, uploadErrMsg);
     }
 
     // Secondary attempt: Fallback to signed upload URL if direct upload returned an error
     if (!uploadSuccess) {
-      console.log('[Storage] Attempting signed upload fallback for avatar...');
+      onProgress?.(78, 'Retrying secure upload...');
+      console.log(`[Storage] Attempting signed upload fallback for ${assetKind}...`);
       try {
         const { data: signData, error: signErr } = await supabase.storage
           .from(AVATAR_BUCKET)
@@ -1086,12 +1100,12 @@ export async function uploadProfileAvatarToStorage(
             uploadErrMsg = '';
           } else {
             uploadErrMsg = signedUpError.message;
-            console.error('[Storage Error] Avatar signed upload fallback failed:', signedUpError.message);
+            console.error(`[Storage Error] ${assetKind} signed upload fallback failed:`, signedUpError.message);
           }
         }
       } catch (fallbackCatch: unknown) {
         const msg = fallbackCatch instanceof Error ? fallbackCatch.message : 'Signed upload failed';
-        console.error('[Storage Error] Avatar signed upload exception:', msg);
+        console.error(`[Storage Error] ${assetKind} signed upload exception:`, msg);
         if (!uploadErrMsg) uploadErrMsg = msg;
       }
     }
@@ -1100,14 +1114,16 @@ export async function uploadProfileAvatarToStorage(
       console.error('[Storage Error] profile-avatars upload failed:', uploadErrMsg);
       return {
         success: false,
-        error: uploadErrMsg || 'Failed to upload profile picture to storage.',
+        error: uploadErrMsg || 'Failed to upload image to storage.',
       };
     }
 
+    onProgress?.(92, 'Finalizing URL...');
     const { data: urlData } = supabase.storage
       .from(AVATAR_BUCKET)
       .getPublicUrl(filePath);
 
+    onProgress?.(100, 'Uploaded');
     return {
       success: true,
       url: urlData.publicUrl,
@@ -1115,7 +1131,7 @@ export async function uploadProfileAvatarToStorage(
     };
   } catch (err: unknown) {
     const message = err instanceof Error ? err.message : 'Storage upload failed';
-    console.error('[Storage Error] profile avatar upload exception:', message);
+    console.error(`[Storage Error] profile ${assetKind} upload exception:`, message);
     return { success: false, error: message };
   }
 }

@@ -12,6 +12,7 @@
 import { Capacitor } from '@capacitor/core';
 import { PushNotifications } from '@capacitor/push-notifications';
 import { supabase, supabaseAnonKey } from './supabase.ts';
+import { fetchOptionalApi } from './realtimeScaling.ts';
 import { safeStorage } from '../utils/safeStorage.ts';
 
 export const ANDROID_CHANNEL_ID = 'absu_notifications';
@@ -758,7 +759,7 @@ export async function sendDiagnosticFcmTest(userId: string): Promise<{
       if (accessToken) {
         headers.Authorization = `Bearer ${accessToken}`;
       }
-      const createRes = await fetch('/api/notifications/create-test', {
+      const createRes = await fetchOptionalApi('/api/notifications/create-test', {
         method: 'POST',
         headers,
         body: JSON.stringify({
@@ -766,11 +767,12 @@ export async function sendDiagnosticFcmTest(userId: string): Promise<{
           entityId: testEntityId,
         }),
       });
-      const contentType = createRes.headers.get('content-type') || '';
-      const createData = contentType.includes('application/json')
-        ? await createRes.json().catch(() => null)
-        : null;
-      if (createRes.ok && createData?.success) {
+      const contentType = createRes?.headers.get('content-type') || '';
+      const createData =
+        createRes && contentType.includes('application/json')
+          ? await createRes.json().catch(() => null)
+          : null;
+      if (createRes?.ok && createData?.success) {
         notifCreated = true;
       } else if (createData?.error) {
         createErrorDetail = createData.error;

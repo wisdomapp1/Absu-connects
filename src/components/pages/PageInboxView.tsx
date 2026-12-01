@@ -95,22 +95,53 @@ export const PageInboxView: React.FC<PageInboxViewProps> = ({ page, initialConvI
   }, [messages.length]);
 
   useEffect(() => {
-    const channel = supabase
-      .channel(`page_inbox:${page.id}`)
+    const channel = supabase.channel(`page_inbox:${page.id}`);
+
+    if (selectedConvId) {
+      channel.on(
+        'postgres_changes',
+        {
+          event: 'INSERT',
+          schema: 'public',
+          table: 'messages',
+          filter: `conversation_id=eq.${selectedConvId}`,
+        },
+        () => {
+          loadMessages(selectedConvId);
+          loadThreads();
+        }
+      );
+    }
+
+    channel
       .on(
         'postgres_changes',
-        { event: 'INSERT', schema: 'public', table: 'messages' },
+        {
+          event: 'INSERT',
+          schema: 'public',
+          table: 'notifications',
+          filter: `recipient_page_id=eq.${page.id}`,
+        },
         (payload) => {
-          const rec = payload.new as { conversation_id?: string };
-          if (selectedConvId && rec.conversation_id === selectedConvId) {
-            loadMessages(selectedConvId);
+          const rec = payload.new as { type?: string };
+          if (!rec?.type || rec.type === 'page_message' || rec.type === 'message') {
+            loadThreads();
           }
-          loadThreads();
         }
       )
       .subscribe();
 
+    const onPageRealtime = (ev: Event) => {
+      const detail = (ev as CustomEvent<{ table?: string; payload?: any }>)?.detail;
+      const pid = detail?.payload?.new?.page_id || detail?.payload?.old?.page_id;
+      if (detail?.table === 'page_conversation_reads' && pid === page.id) {
+        loadThreads();
+      }
+    };
+    window.addEventListener('absu:page-realtime', onPageRealtime);
+
     return () => {
+      window.removeEventListener('absu:page-realtime', onPageRealtime);
       supabase.removeChannel(channel);
     };
   }, [page.id, selectedConvId, loadMessages, loadThreads]);

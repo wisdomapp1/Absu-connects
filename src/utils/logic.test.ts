@@ -1179,4 +1179,665 @@ test('isSuperAdminEmail recognizes configured super admins and rejects ordinary 
   assert.equal(isSuperAdminEmail(null), false);
 });
 
+test('shouldUseExpressApi disables optional Express routes on static hosts and native Capacitor runtimes', async () => {
+  const { shouldUseExpressApi } = await import('../lib/realtimeScaling.ts');
+
+  assert.equal(shouldUseExpressApi({ envFlag: 'false', hostname: 'localhost', protocol: 'http:' }), false);
+  assert.equal(shouldUseExpressApi({ envFlag: '0', hostname: 'absuconnect.com', protocol: 'https:' }), false);
+  assert.equal(shouldUseExpressApi({ isNative: true, hostname: 'localhost', protocol: 'http:' }), false);
+  assert.equal(shouldUseExpressApi({ hostname: 'localhost', protocol: 'capacitor:' }), false);
+  assert.equal(shouldUseExpressApi({ hostname: 'localhost', protocol: 'file:' }), false);
+  assert.equal(shouldUseExpressApi({ hostname: 'absu-connect.vercel.app', protocol: 'https:' }), false);
+  assert.equal(shouldUseExpressApi({ hostname: '', protocol: 'https:' }), false);
+
+  assert.equal(shouldUseExpressApi({ hostname: 'localhost', protocol: 'http:' }), true);
+  assert.equal(shouldUseExpressApi({ hostname: 'absuconnect.com', protocol: 'https:' }), true);
+  assert.equal(
+    shouldUseExpressApi({ envFlag: 'true', hostname: 'absu-connect.vercel.app', protocol: 'https:', isNative: false }),
+    true
+  );
+});
+
+test('fetchOptionalApi trips the session circuit breaker after an HTML 404 static fallback', async () => {
+  const {
+    fetchOptionalApi,
+    isExpressApiEnabled,
+    resetExpressApiCircuitBreakerForTests,
+  } = await import('../lib/realtimeScaling.ts');
+
+  const prevWindow = (globalThis as any).window;
+  const prevFetch = globalThis.fetch;
+  let fetchCalls = 0;
+
+  try {
+    resetExpressApiCircuitBreakerForTests();
+    (globalThis as any).window = {
+      location: { hostname: 'localhost', protocol: 'http:' },
+    };
+
+    globalThis.fetch = (async () => {
+      fetchCalls += 1;
+      return new Response('<!doctype html><html>Not Found</html>', {
+        status: 404,
+        headers: { 'content-type': 'text/html; charset=utf-8' },
+      });
+    }) as typeof fetch;
+
+    const first = await fetchOptionalApi('/api/platform/banner');
+    assert.equal(first, null);
+    assert.equal(fetchCalls, 1);
+    assert.equal(isExpressApiEnabled(), false);
+
+    // Subsequent call must short-circuit with zero network requests
+    const second = await fetchOptionalApi('/api/posts/feed');
+    assert.equal(second, null);
+    assert.equal(fetchCalls, 1);
+
+    // JSON 200 after reset does not trip circuit breaker
+    resetExpressApiCircuitBreakerForTests();
+    globalThis.fetch = (async () => {
+      fetchCalls += 1;
+      return new Response(JSON.stringify({ success: true }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    }) as typeof fetch;
+
+    const okRes = await fetchOptionalApi('/api/platform/banner');
+    assert.ok(okRes);
+    assert.equal(okRes.status, 200);
+    assert.equal(isExpressApiEnabled(), true);
+    assert.equal(fetchCalls, 2);
+  } finally {
+    resetExpressApiCircuitBreakerForTests();
+    globalThis.fetch = prevFetch;
+    if (prevWindow === undefined) {
+      delete (globalThis as any).window;
+    } else {
+      (globalThis as any).window = prevWindow;
+    }
+  }
+});
+
+test('chunkIds deduplicates IDs and splits them into exact bounded batches', async () => {
+  const { chunkIds } = await import('../lib/realtimeScaling.ts');
+
+  assert.deepEqual(chunkIds([], 80), []);
+  const ids = Array.from({ length: 165 }, (_, i) => `u-${i}`);
+  ids.push('u-0', 'u-10'); // duplicates should be stripped
+  const batches = chunkIds(ids, 80);
+  assert.equal(batches.length, 3);
+  assert.equal(batches[0].length, 80);
+  assert.equal(batches[1].length, 80);
+  assert.equal(batches[2].length, 5);
+});
+
+test('shouldTriggerTimedSync enforces cooldown intervals accurately', async () => {
+  const { shouldTriggerTimedSync } = await import('../lib/realtimeScaling.ts');
+
+  assert.equal(shouldTriggerTimedSync(0, 10_000, 60_000), true);
+  assert.equal(shouldTriggerTimedSync(10_000, 45_000, 60_000), false);
+  assert.equal(shouldTriggerTimedSync(10_000, 70_000, 60_000), true);
+  assert.equal(shouldTriggerTimedSync(50_000, 50_001, 0), true);
+});
+
+test('collectNewPendingPostIds buffers only eligible non-self unseen posts and enforces cap', async () => {
+  const { collectNewPendingPostIds } = await import('../lib/realtimeScaling.ts');
+
+  const currentFeed = new Set(['post-1', 'post-2']);
+  let pending = new Set<string>();
+
+  // Skip self-authored post (already optimistically added)
+  const selfRes = collectNewPendingPostIds({
+    currentPostIds: currentFeed,
+    pendingIds: pending,
+    incomingPostId: 'post-3',
+    incomingAuthorId: 'user-me',
+    currentUserId: 'user-me',
+    visibility: 'public',
+  });
+  assert.equal(selfRes.added, false);
+  assert.equal(selfRes.nextPendingIds.size, 0);
+
+  // Skip hidden post
+  const hiddenRes = collectNewPendingPostIds({
+    currentPostIds: currentFeed,
+    pendingIds: pending,
+    incomingPostId: 'post-4',
+    incomingAuthorId: 'user-other',
+    currentUserId: 'user-me',
+    visibility: 'hidden',
+  });
+  assert.equal(hiddenRes.added, false);
+
+  // Skip post already in feed
+  const dupFeedRes = collectNewPendingPostIds({
+    currentPostIds: currentFeed,
+    pendingIds: pending,
+    incomingPostId: 'post-2',
+    incomingAuthorId: 'user-other',
+    currentUserId: 'user-me',
+  });
+  assert.equal(dupFeedRes.added, false);
+
+  // Add eligible unseen post
+  const addedRes = collectNewPendingPostIds({
+    currentPostIds: currentFeed,
+    pendingIds: pending,
+    incomingPostId: 'post-5',
+    incomingAuthorId: 'user-other',
+    currentUserId: 'user-me',
+    visibility: 'public',
+  });
+  assert.equal(addedRes.added, true);
+  assert.equal(addedRes.nextPendingIds.size, 1);
+  pending = addedRes.nextPendingIds;
+
+  // Duplicate pending post ignored
+  const dupPendingRes = collectNewPendingPostIds({
+    currentPostIds: currentFeed,
+    pendingIds: pending,
+    incomingPostId: 'post-5',
+    incomingAuthorId: 'user-other',
+    currentUserId: 'user-me',
+  });
+  assert.equal(dupPendingRes.added, false);
+
+  // Bounded cap keeps oldest evicted cleanly
+  let capped = new Set<string>();
+  for (let i = 0; i < 12; i++) {
+    capped = collectNewPendingPostIds({
+      currentPostIds: [],
+      pendingIds: capped,
+      incomingPostId: `cap-${i}`,
+      incomingAuthorId: 'other',
+      currentUserId: 'me',
+      maxTracked: 10,
+    }).nextPendingIds;
+  }
+  assert.equal(capped.size, 10);
+  assert.equal(capped.has('cap-0'), false);
+  assert.equal(capped.has('cap-11'), true);
+});
+
+test('shouldHandlePageRealtimeUpdate filters Page Realtime updates to relevant managers and active views', async () => {
+  const { shouldHandlePageRealtimeUpdate } = await import('../lib/realtimeScaling.ts');
+
+  // Unrelated Page update while on Home feed -> ignore completely
+  assert.deepEqual(
+    shouldHandlePageRealtimeUpdate({
+      table: 'pages',
+      recordPageId: 'page-other',
+      managedPageIds: ['page-mine'],
+      currentUserId: 'user-1',
+      activeView: 'home',
+      selectedPageId: null,
+    }),
+    { reloadManagedPages: false, dispatchUiEvent: false }
+  );
+
+  // Viewing unrelated Page profile -> update UI without reloading managed Pages list
+  assert.deepEqual(
+    shouldHandlePageRealtimeUpdate({
+      table: 'pages',
+      recordPageId: 'page-other',
+      managedPageIds: ['page-mine'],
+      currentUserId: 'user-1',
+      activeView: 'page-profile',
+      selectedPageId: 'page-other',
+    }),
+    { reloadManagedPages: false, dispatchUiEvent: true }
+  );
+
+  // Managed Page conversation read update -> reload managed badge counts + dispatch UI event
+  assert.deepEqual(
+    shouldHandlePageRealtimeUpdate({
+      table: 'page_conversation_reads',
+      recordPageId: 'page-mine',
+      managedPageIds: ['page-mine'],
+      currentUserId: 'user-1',
+      activeView: 'home',
+      selectedPageId: null,
+    }),
+    { reloadManagedPages: true, dispatchUiEvent: true }
+  );
+
+  // Current user's page_followers change -> dispatch UI event only
+  assert.deepEqual(
+    shouldHandlePageRealtimeUpdate({
+      table: 'page_followers',
+      recordPageId: 'page-other',
+      recordUserId: 'user-1',
+      managedPageIds: ['page-mine'],
+      currentUserId: 'user-1',
+      activeView: 'home',
+      selectedPageId: null,
+    }),
+    { reloadManagedPages: false, dispatchUiEvent: true }
+  );
+});
+
+test('presenceService enforces 60s heartbeat write cooldown and 80-ID batch queries', async () => {
+  const {
+    updateMyPresence,
+    fetchPresences,
+    resetPresenceCooldownForTests,
+  } = await import('../lib/presenceService.ts');
+  const { supabase } = await import('../lib/supabase.ts');
+
+  const prevGetSession = supabase.auth.getSession.bind(supabase.auth);
+  const prevFrom = supabase.from.bind(supabase);
+  let upsertCalls = 0;
+  const queriedBatchSizes: number[] = [];
+
+  try {
+    resetPresenceCooldownForTests();
+    (supabase.auth as any).getSession = async () => ({
+      data: { session: { user: { id: 'user-presence-1' } } },
+    });
+    (supabase as any).from = (table: string) => {
+      assert.equal(table, 'user_presence');
+      return {
+        upsert: async () => {
+          upsertCalls += 1;
+          return { error: null };
+        },
+        select: () => ({
+          in: async (_col: string, batch: string[]) => {
+            queriedBatchSizes.push(batch.length);
+            return {
+              data: batch.map((id) => ({
+                user_id: id,
+                last_seen_at: '2026-11-27T12:00:00.000Z',
+              })),
+              error: null,
+            };
+          },
+        }),
+      };
+    };
+
+    const firstWrite = await updateMyPresence('user-presence-1');
+    const secondWriteImmediate = await updateMyPresence('user-presence-1');
+    const forcedWrite = await updateMyPresence('user-presence-1', { force: true });
+
+    assert.equal(firstWrite, true);
+    assert.equal(secondWriteImmediate, false);
+    assert.equal(forcedWrite, true);
+    assert.equal(upsertCalls, 2);
+
+    const peerIds = Array.from({ length: 165 }, (_, i) => `peer-${i}`);
+    const presenceMap = await fetchPresences(peerIds);
+    assert.deepEqual(queriedBatchSizes, [80, 80, 5]);
+    assert.equal(Object.keys(presenceMap).length, 165);
+  } finally {
+    resetPresenceCooldownForTests();
+    (supabase.auth as any).getSession = prevGetSession;
+    (supabase as any).from = prevFrom;
+  }
+});
+
+test('calculateProfileCompletion computes dynamic 0-100% and rejects DiceBear or placeholder values', async () => {
+  const {
+    calculateProfileCompletion,
+    isRealUploadedAvatar,
+    findFacultyForDepartment,
+  } = await import('../lib/profileCompletion.ts');
+
+  assert.equal(isRealUploadedAvatar(''), false);
+  assert.equal(
+    isRealUploadedAvatar('https://api.dicebear.com/7.x/initials/svg?seed=Test'),
+    false
+  );
+  assert.equal(isRealUploadedAvatar('blob:http://localhost:3000/123', { allowBlobPreview: false }), false);
+  assert.equal(isRealUploadedAvatar('blob:http://localhost:3000/123', { allowBlobPreview: true }), true);
+  assert.equal(
+    isRealUploadedAvatar('https://aqzolewmhpmrcvkrvchn.supabase.co/storage/v1/object/public/profile-avatars/u1/pic.jpg'),
+    true
+  );
+
+  // Empty / default user profile = 0%
+  const empty = calculateProfileCompletion({
+    avatar: 'https://api.dicebear.com/7.x/initials/svg?seed=ABSU',
+    name: 'ABSU Student',
+    department: 'Undergraduate Student',
+    faculty: 'Abia State University',
+    level: '',
+    bio: '',
+    interests: [],
+    coverUrl: '',
+  });
+  assert.equal(empty.percentage, 0);
+  assert.equal(empty.isBasicComplete, false);
+  assert.equal(empty.missingBasicFields.length, 5);
+
+  // Basic Stage 1 complete (no bio, interests, cover) = 80%
+  const basicOnly = calculateProfileCompletion({
+    avatar: 'https://cdn.example.com/avatar.jpg',
+    name: 'Chinedu Okeke',
+    department: 'Computer Science',
+    faculty: 'Faculty of Physical Sciences',
+    level: '300 Level',
+    bio: '',
+    interests: [],
+    coverUrl: '',
+  });
+  assert.equal(basicOnly.percentage, 80);
+  assert.equal(basicOnly.isBasicComplete, true);
+  assert.equal(basicOnly.isFullyComplete, false);
+  assert.equal(basicOnly.missingBasicFields.length, 0);
+  assert.equal(basicOnly.missingOptionalFields.length, 3);
+
+  // Missing one required field (e.g. avatar) fails Stage 1 even if optional fields exist
+  const missingAvatar = calculateProfileCompletion({
+    avatar: 'https://api.dicebear.com/7.x/initials/svg?seed=Chinedu',
+    name: 'Chinedu Okeke',
+    department: 'Computer Science',
+    faculty: 'Faculty of Physical Sciences',
+    level: '300 Level',
+    bio: 'Final year CS student building campus tools.',
+    interests: ['Coding', 'Football'],
+    coverUrl: 'https://cdn.example.com/cover.jpg',
+  });
+  assert.equal(missingAvatar.isBasicComplete, false);
+  assert.equal(missingAvatar.percentage, 80);
+  assert.deepEqual(
+    missingAvatar.missingBasicFields.map((f) => f.key),
+    ['avatar']
+  );
+
+  // Fully enhanced profile = 100%
+  const full = calculateProfileCompletion({
+    avatar: 'https://cdn.example.com/avatar.jpg',
+    name: 'Chinedu Okeke',
+    department: 'Computer Science',
+    faculty: 'Faculty of Physical Sciences',
+    level: '300 Level',
+    bio: 'Builder & ABSU Computer Science student.',
+    interests: ['Coding'],
+    coverUrl: 'https://cdn.example.com/cover.jpg',
+  });
+  assert.equal(full.percentage, 100);
+  assert.equal(full.isBasicComplete, true);
+  assert.equal(full.isFullyComplete, true);
+
+  assert.equal(findFacultyForDepartment('Computer Science'), 'Faculty of Physical Sciences');
+  assert.equal(findFacultyForDepartment('Nursing Science'), 'College of Medicine & Health Sciences');
+});
+
+test('evaluateProfileOnboardingStatus blocks new user bypasses while preserving legacy incomplete users', async () => {
+  const { evaluateProfileOnboardingStatus } = await import('../lib/profileCompletion.ts');
+
+  // 1. Newly registered user with default placeholders and local 'skipped' tampering MUST still be gated
+  const newUserBypassAttempt = evaluateProfileOnboardingStatus({
+    profile: {
+      name: 'Adaeze Nwosu',
+      avatar: 'https://api.dicebear.com/7.x/initials/svg?seed=Adaeze',
+      department: 'Undergraduate Student',
+      faculty: 'Abia State University',
+      level: '',
+    },
+    profileCreatedAt: '2026-12-05T10:00:00.000Z',
+    authUserCreatedAt: '2026-12-05T10:00:00.000Z',
+    authUserMetadata: {
+      onboarding_version: 2,
+      onboarding_skipped: true,
+      onboarding_completed: true,
+    },
+    localOnboardingStatus: 'skipped',
+  });
+  assert.equal(newUserBypassAttempt.requiresMandatorySetup, true);
+  assert.equal(newUserBypassAttempt.isLegacyIncompleteUser, false);
+  assert.equal(newUserBypassAttempt.stage, 'basic');
+
+  // 2. New user who completed all 5 mandatory fields and deferred Stage 2 ('completed') enters cleanly
+  const newUserBasicDone = evaluateProfileOnboardingStatus({
+    profile: {
+      name: 'Adaeze Nwosu',
+      avatar: 'https://aqzolewmhpmrcvkrvchn.supabase.co/storage/v1/object/public/profile-avatars/u1/a.jpg',
+      department: 'Microbiology',
+      faculty: 'Faculty of Biological Sciences',
+      level: '200 Level',
+    },
+    profileCreatedAt: '2026-12-05T10:00:00.000Z',
+    authUserCreatedAt: '2026-12-05T10:00:00.000Z',
+    authUserMetadata: {
+      onboarding_version: 2,
+      onboarding_stage: 'completed',
+    },
+  });
+  assert.equal(newUserBasicDone.requiresMandatorySetup, false);
+  assert.equal(newUserBasicDone.isBasicComplete, true);
+  assert.equal(newUserBasicDone.stage, 'completed');
+  assert.equal(newUserBasicDone.completion.percentage, 80);
+
+  // 3. New user right after Stage 1 save stays on Stage 2 optional enhancement until completing or choosing Do This Later
+  const newUserOptionalStage = evaluateProfileOnboardingStatus({
+    profile: {
+      name: 'Adaeze Nwosu',
+      avatar: 'https://aqzolewmhpmrcvkrvchn.supabase.co/storage/v1/object/public/profile-avatars/u1/a.jpg',
+      department: 'Microbiology',
+      faculty: 'Faculty of Biological Sciences',
+      level: '200 Level',
+    },
+    authUserCreatedAt: '2026-12-05T10:00:00.000Z',
+    authUserMetadata: {
+      onboarding_version: 2,
+      onboarding_stage: 'optional',
+    },
+  });
+  assert.equal(newUserOptionalStage.requiresMandatorySetup, false);
+  assert.equal(newUserOptionalStage.stage, 'optional');
+
+  // 4. Existing pre-rollout user with incomplete profile is NOT locked out and flagged as legacy incomplete
+  const legacyIncomplete = evaluateProfileOnboardingStatus({
+    profile: {
+      name: 'Emeka Obi',
+      avatar: 'https://api.dicebear.com/7.x/initials/svg?seed=Emeka',
+      department: 'Undergraduate Student',
+      faculty: 'Abia State University',
+      level: '100 Level',
+    },
+    profileCreatedAt: '2026-11-10T09:00:00.000Z',
+    authUserCreatedAt: '2026-11-10T09:00:00.000Z',
+    authUserMetadata: {
+      onboarding_skipped: true,
+    },
+  });
+  assert.equal(legacyIncomplete.requiresMandatorySetup, false);
+  assert.equal(legacyIncomplete.isLegacyIncompleteUser, true);
+  assert.equal(legacyIncomplete.isBasicComplete, false);
+});
+
+test('mapProfileRowToUser merges user_metadata enhancement fields and avoids fake level or completion defaults', async () => {
+  const { mapProfileRowToUser } = await import('../lib/profileService.ts');
+
+  // Freshly registered row with only display_name and no avatar/level/department
+  const incompleteUser = mapProfileRowToUser(
+    {
+      id: 'user-fresh-1',
+      display_name: 'Kelechi Eze',
+      created_at: '2026-12-05T12:00:00.000Z',
+    },
+    'kelechi@example.com',
+    'self',
+    {}
+  );
+  assert.equal(incompleteUser.name, 'Kelechi Eze');
+  assert.equal(incompleteUser.level, '');
+  assert.equal(incompleteUser.onboardingCompleted, false);
+  assert.equal(incompleteUser.basicProfileCompleted, false);
+
+  // Own-user row hydrated with user_metadata fallback when optional columns are null in DB
+  const hydratedUser = mapProfileRowToUser(
+    {
+      id: 'user-hydrated-1',
+      display_name: 'Ngozi Uche',
+      avatar_url: 'https://aqzolewmhpmrcvkrvchn.supabase.co/storage/v1/object/public/profile-avatars/u1/a.jpg',
+      department: 'Law (LL.B)',
+      level: '400 Level',
+      created_at: '2026-12-05T12:00:00.000Z',
+    },
+    'ngozi@example.com',
+    'self',
+    {
+      faculty: 'Faculty of Law',
+      interests: ['Debating', 'Reading'],
+      cover_url: 'https://aqzolewmhpmrcvkrvchn.supabase.co/storage/v1/object/public/profile-avatars/u1/c.jpg',
+      onboarding_stage: 'completed',
+    }
+  );
+  assert.equal(hydratedUser.faculty, 'Faculty of Law');
+  assert.deepEqual(hydratedUser.interests, ['Debating', 'Reading']);
+  assert.equal(
+    hydratedUser.coverUrl,
+    'https://aqzolewmhpmrcvkrvchn.supabase.co/storage/v1/object/public/profile-avatars/u1/c.jpg'
+  );
+  assert.equal(hydratedUser.basicProfileCompleted, true);
+  assert.equal(hydratedUser.onboardingCompleted, true);
+});
+
+test('extractProfilePhotos and extractProfileReels extract real user photos/videos without duplication or cross-mixing', async () => {
+  const { extractProfilePhotos, extractProfileReels } = await import('../lib/profileViewUtils.ts');
+
+  const samplePosts: any[] = [
+    {
+      id: 'post-img-1',
+      mediaItems: [
+        { id: 'm1', kind: 'image', secure_url: 'https://cdn.example.com/a.jpg' },
+        { id: 'm1-dup', kind: 'image', secure_url: 'https://cdn.example.com/a.jpg' },
+        { id: 'm2', kind: 'image', secure_url: 'https://cdn.example.com/b.jpg' },
+      ],
+      content: 'Lab practicals',
+      createdAt: '2026-12-01T10:00:00Z',
+    },
+    {
+      id: 'post-vid-1',
+      mediaType: 'video',
+      mediaUrl: 'https://cdn.example.com/reel1.mp4',
+      mediaItems: [{ id: 'v1', kind: 'video', secure_url: 'https://cdn.example.com/reel1.mp4' }],
+      content: 'SUG Week Highlight',
+      createdAt: '2026-12-01T11:00:00Z',
+    },
+    {
+      id: 'post-img-legacy',
+      mediaType: 'image',
+      mediaUrl: 'https://cdn.example.com/legacy.jpg',
+      content: 'Lecture hall',
+      createdAt: '2026-12-01T12:00:00Z',
+    },
+  ];
+
+  const photos = extractProfilePhotos(samplePosts);
+  assert.equal(photos.length, 3);
+  assert.deepEqual(
+    photos.map((p) => p.url),
+    [
+      'https://cdn.example.com/a.jpg',
+      'https://cdn.example.com/b.jpg',
+      'https://cdn.example.com/legacy.jpg',
+    ]
+  );
+
+  const reels = extractProfileReels(samplePosts);
+  assert.equal(reels.length, 1);
+  assert.equal(reels[0].id, 'post-vid-1');
+});
+
+test('computeMutualFriends intersects accepted connections accurately and deduplicates', async () => {
+  const { computeMutualFriends } = await import('../lib/profileViewUtils.ts');
+  const u1 = { id: 'u1', name: 'Chidi' } as any;
+  const u2 = { id: 'u2', name: 'Amaka' } as any;
+  const u3 = { id: 'u3', name: 'Ngozi' } as any;
+  const u4 = { id: 'u4', name: 'Tunde' } as any;
+
+  const res = computeMutualFriends([u1, u2, u3], [u2, u3, u2, u4]);
+  assert.equal(res.mutualCount, 2);
+  assert.deepEqual(
+    res.mutualFriends.map((u) => u.id),
+    ['u2', 'u3']
+  );
+});
+
+test('getStructuredAboutSections honors privacy rules, omits empty sections, and sanitizes social URLs', async () => {
+  const {
+    getStructuredAboutSections,
+    canViewBirthday,
+    normalizeSocialHref,
+  } = await import('../lib/profileViewUtils.ts');
+
+  assert.equal(normalizeSocialHref('javascript:alert(1)', 'website'), null);
+  assert.equal(normalizeSocialHref('data:text/html,xss', 'instagram'), null);
+  assert.equal(normalizeSocialHref('@chidi_absu', 'x'), 'https://x.com/chidi_absu');
+  assert.equal(normalizeSocialHref('chidi.dev', 'website'), 'https://chidi.dev');
+
+  // Empty optional sections (work/interests/contact) must be omitted
+  const minimalUser: any = {
+    id: 'u-min',
+    name: 'Uche Kalu',
+    handle: '@uchekalu',
+    department: 'Computer Science',
+    faculty: 'Faculty of Physical Sciences',
+    level: '300 Level',
+    campus: 'Uturu (Main Campus)',
+    bio: '',
+    interests: [],
+    createdAt: '2026-11-15T00:00:00Z',
+    relationshipState: 'none',
+  };
+
+  const minimalGroups = getStructuredAboutSections(minimalUser, {
+    isMe: false,
+    profileAudience: 'campus',
+  });
+  assert.deepEqual(
+    minimalGroups.map((g) => g.id),
+    ['personal', 'education']
+  );
+
+  // Birthday visibility gates friends vs only_me vs public
+  assert.equal(canViewBirthday('2003-04-12', 'only_me', false, 'friends'), false);
+  assert.equal(canViewBirthday('2003-04-12', 'only_me', true, 'self'), true);
+  assert.equal(canViewBirthday('2003-04-12', 'friends', false, 'none'), false);
+  assert.equal(canViewBirthday('2003-04-12', 'friends', false, 'friends'), true);
+
+  // Audience set to 'friends' hides About groups from non-friends
+  const hiddenAbout = getStructuredAboutSections(minimalUser, {
+    isMe: false,
+    profileAudience: 'friends',
+  });
+  assert.equal(hiddenAbout.length, 0);
+
+  // Fully populated profile includes all 5 groups with safe links
+  const fullUser: any = {
+    ...minimalUser,
+    hometown: 'Umuahia',
+    birthday: '2003-04-12',
+    birthdayVisibility: 'public',
+    occupation: 'Frontend Developer',
+    workplace: 'ABSU Tech Hub',
+    workDescription: 'Building campus utilities and leading study workshops.',
+    interests: ['Coding', 'Photography'],
+    website: 'uchekalu.dev',
+    socialLinks: {
+      x: '@uche_k',
+      github: 'uchekalu',
+      instagram: 'javascript:bad()',
+    },
+  };
+  const fullGroups = getStructuredAboutSections(fullUser, {
+    isMe: false,
+    profileAudience: 'campus',
+  });
+  assert.deepEqual(
+    fullGroups.map((g) => g.id),
+    ['personal', 'education', 'work', 'interests', 'contact']
+  );
+  const contactGroup = fullGroups.find((g) => g.id === 'contact');
+  assert.equal(contactGroup?.entries.length, 3); // website, x, github (javascript: rejected)
+});
+
+
+
+
 

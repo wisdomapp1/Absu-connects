@@ -1,4 +1,5 @@
 import { supabase } from './supabase.ts';
+import { fetchOptionalApi } from './realtimeScaling.ts';
 import type {
   Community,
   CommunityMember,
@@ -115,7 +116,7 @@ export async function fetchCommunities(params?: {
     if (params?.tab) qs.set('tab', params.tab);
 
     const headers = await getAuthHeaders(false);
-    const res = await fetch(`/api/communities?${qs.toString()}`, { headers }).catch(() => null);
+    const res = await fetchOptionalApi(`/api/communities?${qs.toString()}`, { headers });
     const json = res?.ok ? await parseApiJson(res) : null;
     if (json?.success && Array.isArray(json.communities)) {
       return json.communities;
@@ -176,7 +177,7 @@ export async function fetchCommunityById(
   try {
     const qs = currentUserId ? `?userId=${encodeURIComponent(currentUserId)}` : '';
     const headers = await getAuthHeaders(false);
-    const res = await fetch(`/api/communities/${encodeURIComponent(communityId)}${qs}`, { headers }).catch(() => null);
+    const res = await fetchOptionalApi(`/api/communities/${encodeURIComponent(communityId)}${qs}`, { headers });
     const json = res?.ok ? await parseApiJson(res) : null;
     if (json?.success && json.community) {
       return json.community;
@@ -219,11 +220,11 @@ export async function createCommunity(
 ): Promise<{ success: boolean; community?: Community; error?: string }> {
   try {
     const headers = await getAuthHeaders(true);
-    const res = await fetch('/api/communities', {
+    const res = await fetchOptionalApi('/api/communities', {
       method: 'POST',
       headers,
       body: JSON.stringify({ ...input, creatorId }),
-    }).catch(() => null);
+    });
 
     const json = await parseApiJson(res);
     if (res && json) {
@@ -292,11 +293,11 @@ export async function updateCommunity(
 ): Promise<{ success: boolean; community?: Community; error?: string }> {
   try {
     const headers = await getAuthHeaders(true);
-    const res = await fetch(`/api/communities/${encodeURIComponent(communityId)}`, {
+    const res = await fetchOptionalApi(`/api/communities/${encodeURIComponent(communityId)}`, {
       method: 'PATCH',
       headers,
       body: JSON.stringify({ ...updates, currentUserId }),
-    }).catch(() => null);
+    });
 
     const json = await parseApiJson(res);
     if (res && json) {
@@ -341,11 +342,11 @@ export async function deleteCommunity(
 ): Promise<{ success: boolean; error?: string }> {
   try {
     const headers = await getAuthHeaders(true);
-    const res = await fetch(`/api/communities/${encodeURIComponent(communityId)}`, {
+    const res = await fetchOptionalApi(`/api/communities/${encodeURIComponent(communityId)}`, {
       method: 'DELETE',
       headers,
       body: JSON.stringify({ currentUserId }),
-    }).catch(() => null);
+    });
 
     const json = await parseApiJson(res);
     if (res && json) {
@@ -371,11 +372,11 @@ export async function joinCommunity(
 ): Promise<{ success: boolean; status?: 'active' | 'pending'; error?: string }> {
   try {
     const headers = await getAuthHeaders(true);
-    const res = await fetch(`/api/communities/${encodeURIComponent(communityId)}/join`, {
+    const res = await fetchOptionalApi(`/api/communities/${encodeURIComponent(communityId)}/join`, {
       method: 'POST',
       headers,
       body: JSON.stringify({ userId }),
-    }).catch(() => null);
+    });
 
     const json = await parseApiJson(res);
     if (res && json) {
@@ -428,11 +429,11 @@ export async function leaveCommunity(
 ): Promise<{ success: boolean; error?: string }> {
   try {
     const headers = await getAuthHeaders(true);
-    const res = await fetch(`/api/communities/${encodeURIComponent(communityId)}/leave`, {
+    const res = await fetchOptionalApi(`/api/communities/${encodeURIComponent(communityId)}/leave`, {
       method: 'POST',
       headers,
       body: JSON.stringify({ userId }),
-    }).catch(() => null);
+    });
 
     const json = await parseApiJson(res);
     if (res && json) {
@@ -460,9 +461,9 @@ export async function leaveCommunity(
 export async function fetchCommunityMembers(communityId: string): Promise<CommunityMember[]> {
   try {
     const headers = await getAuthHeaders(false);
-    const res = await fetch(`/api/communities/${encodeURIComponent(communityId)}/members`, {
+    const res = await fetchOptionalApi(`/api/communities/${encodeURIComponent(communityId)}/members`, {
       headers,
-    }).catch(() => null);
+    });
     const json = res?.ok ? await parseApiJson(res) : null;
     if (json?.success && Array.isArray(json.members)) {
       return json.members;
@@ -522,11 +523,11 @@ export async function updateMemberRole(
 ): Promise<{ success: boolean; error?: string }> {
   try {
     const headers = await getAuthHeaders(true);
-    const res = await fetch(`/api/communities/${encodeURIComponent(communityId)}/manage-request`, {
+    const res = await fetchOptionalApi(`/api/communities/${encodeURIComponent(communityId)}/manage-request`, {
       method: 'POST',
       headers,
       body: JSON.stringify({ targetUserId, action: 'role', role: newRole, currentUserId }),
-    }).catch(() => null);
+    });
 
     const json = await parseApiJson(res);
     if (res && json) {
@@ -553,11 +554,11 @@ export async function removeMember(
 ): Promise<{ success: boolean; error?: string }> {
   try {
     const headers = await getAuthHeaders(true);
-    const res = await fetch(`/api/communities/${encodeURIComponent(communityId)}/manage-request`, {
+    const res = await fetchOptionalApi(`/api/communities/${encodeURIComponent(communityId)}/manage-request`, {
       method: 'POST',
       headers,
       body: JSON.stringify({ targetUserId, action: 'remove', currentUserId }),
-    }).catch(() => null);
+    });
 
     const json = await parseApiJson(res);
     if (res && json) {
@@ -587,11 +588,11 @@ export async function manageMembershipRequest(
 ): Promise<{ success: boolean; error?: string }> {
   try {
     const headers = await getAuthHeaders(true);
-    const res = await fetch(`/api/communities/${encodeURIComponent(communityId)}/manage-request`, {
+    const res = await fetchOptionalApi(`/api/communities/${encodeURIComponent(communityId)}/manage-request`, {
       method: 'POST',
       headers,
       body: JSON.stringify({ targetUserId, action, currentUserId }),
-    }).catch(() => null);
+    });
 
     const json = await parseApiJson(res);
     if (res && json) {
@@ -722,14 +723,14 @@ export async function togglePinCommunityPost(
 ): Promise<{ success: boolean; error?: string }> {
   try {
     const headers = await getAuthHeaders(true);
-    const res = await fetch(
+    const res = await fetchOptionalApi(
       `/api/communities/${encodeURIComponent(communityId)}/posts/${encodeURIComponent(postId)}/pin`,
       {
         method: 'POST',
         headers,
         body: JSON.stringify({ isPinned: !isPinned }),
       }
-    ).catch(() => null);
+    );
 
     const json = await parseApiJson(res);
     if (res && json) {

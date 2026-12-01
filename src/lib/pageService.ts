@@ -1,4 +1,5 @@
 import { supabase } from './supabase.ts';
+import { fetchOptionalApi } from './realtimeScaling.ts';
 import {
   formatPageCategoryLabel,
   getPageCategoryFilterValues,
@@ -252,7 +253,7 @@ export async function fetchMrAnonymousPage(currentUserId?: string): Promise<Page
 
       if (pageErr || !pageRow) {
         // Fallback to Express backend only if mounted (returns null cleanly on static deployment)
-        const apiRes = await fetch(`/api/pages/${MR_ANONYMOUS_SLUG}`, { headers }).catch(() => null);
+        const apiRes = await fetchOptionalApi(`/api/pages/${MR_ANONYMOUS_SLUG}`, { headers });
         const apiJson = apiRes?.ok ? await parseApiJson(apiRes) : null;
         if (apiJson?.success && apiJson.page) {
           const mappedApi = mapSupabasePageRowToPage(apiJson.page, {
@@ -574,9 +575,9 @@ export async function fetchPageById(
       if (error || !pageRow) {
         // Fallback to Express server only when mounted
         const token = currentUserId ? await getAuthToken() : null;
-        const apiRes = await fetch(`/api/pages/${encodeURIComponent(pageIdOrSlug)}`, {
+        const apiRes = await fetchOptionalApi(`/api/pages/${encodeURIComponent(pageIdOrSlug)}`, {
           headers: token ? { Authorization: `Bearer ${token}` } : {},
-        }).catch(() => null);
+        });
         const apiJson = apiRes?.ok ? await parseApiJson(apiRes) : null;
         if (apiJson?.success && apiJson.page) {
           const mappedApi = mapSupabasePageRowToPage(apiJson.page, {
@@ -769,7 +770,7 @@ export async function discoverPages(params?: {
         if (params?.category) qs.set('category', params.category);
         if (params?.search) qs.set('search', params.search);
         if (params?.limit) qs.set('limit', String(params.limit));
-        const apiRes = await fetch(`/api/pages?${qs.toString()}`).catch(() => null);
+        const apiRes = await fetchOptionalApi(`/api/pages?${qs.toString()}`);
         const apiJson = apiRes?.ok ? await parseApiJson(apiRes) : null;
         if (apiJson?.success && Array.isArray(apiJson.pages)) {
           const mappedFromApi = apiJson.pages
@@ -1427,9 +1428,9 @@ export async function checkIsPageManager(pageId: string, userId: string): Promis
     if (pageId === MR_ANONYMOUS_PAGE_ID) {
       const token = await getAuthToken();
       if (token) {
-        const res = await fetch('/api/pages/mr-anonymous/is-manager', {
+        const res = await fetchOptionalApi('/api/pages/mr-anonymous/is-manager', {
           headers: { Authorization: `Bearer ${token}` },
-        }).catch(() => null);
+        });
         const data = res?.ok ? await parseApiJson(res) : null;
         if (data && typeof data.isManager === 'boolean') {
           return data.isManager;
@@ -1581,7 +1582,7 @@ export async function fetchPagePosts(pageId: string, currentUserId?: string): Pr
       pageId === MR_ANONYMOUS_PAGE_ID
         ? '/api/pages/mr-anonymous/posts'
         : `/api/pages/${encodeURIComponent(pageId)}/posts`;
-    const res = await fetch(apiEndpoint).catch(() => null);
+    const res = await fetchOptionalApi(apiEndpoint);
     const json = res?.ok ? await parseApiJson(res) : null;
     if (json?.success && Array.isArray(json.posts)) {
       postRows = json.posts as unknown as SupabasePostRow[];
@@ -2053,9 +2054,9 @@ export async function fetchAdminPagesStats(): Promise<AdminPagesStats> {
     try {
       const token = await getAuthToken();
       if (token) {
-        const res = await fetch('/api/admin/pages/stats', {
+        const res = await fetchOptionalApi('/api/admin/pages/stats', {
           headers: { Authorization: `Bearer ${token}` },
-        }).catch(() => null);
+        });
         const json = res?.ok ? await parseApiJson(res) : null;
         if (json?.success && json.stats) {
           return json.stats as AdminPagesStats;
@@ -2125,9 +2126,9 @@ export async function adminListPages(params?: {
         if (params?.search) qs.set('search', params.search);
         if (params?.status) qs.set('status', params.status);
         if (params?.verified) qs.set('verified', params.verified);
-        const res = await fetch(`/api/admin/pages?${qs.toString()}`, {
+        const res = await fetchOptionalApi(`/api/admin/pages?${qs.toString()}`, {
           headers: { Authorization: `Bearer ${token}` },
-        }).catch(() => null);
+        });
         const json = res?.ok ? await parseApiJson(res) : null;
         if (json?.success && Array.isArray(json.pages)) {
           return dedupePages(
@@ -2203,14 +2204,14 @@ export async function adminSetPageStatus(
   try {
     const token = await getAuthToken();
     if (token) {
-      const res = await fetch(`/api/admin/pages/${encodeURIComponent(pageId)}/status`, {
+      const res = await fetchOptionalApi(`/api/admin/pages/${encodeURIComponent(pageId)}/status`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
           Authorization: `Bearer ${token}`,
         },
         body: JSON.stringify({ status, reason, explanation }),
-      }).catch(() => null);
+      });
       const json = await parseApiJson(res);
       if (res && json) {
         if (res.ok && json.success) return { success: true };
@@ -2313,14 +2314,14 @@ export async function submitAnonymousPost(
       return { success: false, error: 'Please sign in before submitting an anonymous post.' };
     }
 
-    const apiRes = await fetch('/api/pages/mr-anonymous/submit', {
+    const apiRes = await fetchOptionalApi('/api/pages/mr-anonymous/submit', {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
         Authorization: `Bearer ${token}`,
       },
       body: JSON.stringify({ body: cleanBody }),
-    }).catch(() => null);
+    });
 
     const apiJson = await parseApiJson(apiRes);
     if (apiRes && apiJson) {
@@ -2382,9 +2383,9 @@ export async function fetchPendingSubmissions(pageId: string): Promise<Anonymous
   try {
     const token = await getAuthToken();
     if (token) {
-      const res = await fetch('/api/pages/mr-anonymous/pending-submissions', {
+      const res = await fetchOptionalApi('/api/pages/mr-anonymous/pending-submissions', {
         headers: { Authorization: `Bearer ${token}` },
-      }).catch(() => null);
+      });
       const json = res?.ok ? await parseApiJson(res) : null;
       if (json?.success && Array.isArray(json.submissions)) {
         return json.submissions as AnonymousSubmission[];
@@ -2412,14 +2413,14 @@ export async function reviewAnonymousSubmission(
   try {
     const token = await getAuthToken();
     if (token) {
-      const res = await fetch('/api/pages/mr-anonymous/review-submission', {
+      const res = await fetchOptionalApi('/api/pages/mr-anonymous/review-submission', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
           Authorization: `Bearer ${token}`,
         },
         body: JSON.stringify({ submissionId, decision }),
-      }).catch(() => null);
+      });
 
       const json = await parseApiJson(res);
       if (res && json) {
@@ -3154,9 +3155,9 @@ export async function adminListVerificationRequests(): Promise<PageVerificationR
   try {
     const token = await getAuthToken();
     if (token) {
-      const res = await fetch('/api/admin/pages/verification-requests', {
+      const res = await fetchOptionalApi('/api/admin/pages/verification-requests', {
         headers: { Authorization: `Bearer ${token}` },
-      }).catch(() => null);
+      });
       const json = res?.ok ? await parseApiJson(res) : null;
       if (json?.success && Array.isArray(json.requests)) {
         return json.requests as PageVerificationRequest[];

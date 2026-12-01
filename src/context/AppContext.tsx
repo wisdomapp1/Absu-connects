@@ -18,6 +18,12 @@ import type {
 } from '../types/index.ts';
 import { calculateUnreadCount } from '../utils/logic.ts';
 import { safeStorage, safePushState, safeReplaceState } from '../utils/safeStorage.ts';
+import {
+  collectNewPendingPostIds,
+  fetchOptionalApi,
+  shouldHandlePageRealtimeUpdate,
+  shouldTriggerTimedSync,
+} from '../lib/realtimeScaling.ts';
 import { useAuth } from './AuthContext.tsx';
 import { supabase } from '../lib/supabase.ts';
 import {
@@ -200,6 +206,8 @@ export interface AppContextType {
   hasMorePosts: boolean;
   loadMorePosts: () => Promise<void>;
   refreshPosts: () => Promise<void>;
+  pendingNewPostsCount: number;
+  applyPendingNewPosts: () => Promise<void>;
   feedFilter: FeedFilter;
   setFeedFilter: (filter: FeedFilter) => void;
   createPost: (
@@ -420,6 +428,13 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const authUserId = auth.user?.id || null;
   const refreshAuthProfileRef = useRef(auth.refreshProfile);
   refreshAuthProfileRef.current = auth.refreshProfile;
+  const authViewRef = useRef(auth.authView);
+  authViewRef.current = auth.authView;
+  const requiresMandatorySetupRef = useRef(
+    auth.requiresMandatoryProfileSetup || auth.onboardingStage === 'optional'
+  );
+  requiresMandatorySetupRef.current =
+    auth.requiresMandatoryProfileSetup || auth.onboardingStage === 'optional';
 
   const [currentUser, setCurrentUser] = useState<User>(() => auth.profile || defaultEmptyUser);
 
@@ -509,9 +524,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         return;
       }
       try {
-        const res = await fetch('/api/users/me/restriction', {
+        const res = await fetchOptionalApi('/api/users/me/restriction', {
           headers: { Authorization: `Bearer ${token}` },
-        }).catch(() => null);
+        });
         const ct = (res?.headers.get('content-type') || '').toLowerCase();
         if (res && res.ok && ct.includes('application/json') && !isCancelled) {
           const data = await res.json().catch(() => null);
@@ -1057,10 +1072,18 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   useEffect(() => {
     if (typeof window === 'undefined') return;
 
-    // Anchor the root history entry so Android Back gesture has a state to pop from
-    safeReplaceState({ view: 'home', tab: 'home', root: true }, '', window.location.pathname);
+    // Anchor the root history entry only once the user is inside the main app
+    if (authViewRef.current === 'app' && !requiresMandatorySetupRef.current) {
+      safeReplaceState({ view: 'home', tab: 'home', root: true }, '', window.location.pathname);
+    }
 
     const handlePopState = () => {
+      // Strictly block back-button navigation out of mandatory basic setup / optional enhancement
+      if (requiresMandatorySetupRef.current || authViewRef.current === 'profile-setup') {
+        safePushState({ view: 'profile-setup' }, '', `${window.location.pathname}?view=profile-setup`);
+        return;
+      }
+
       // Step A: Close any dismissible overlay first without changing the underlying screen
       if (imageLightboxUrlRef.current) {
         setImageLightboxUrlState(null);
@@ -1126,6 +1149,18 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
     if (Capacitor.isNativePlatform()) {
       CapacitorApp.addListener('backButton', () => {
+        // 0. Block bypassing mandatory profile setup via Android hardware back button
+        if (requiresMandatorySetupRef.current || authViewRef.current === 'profile-setup') {
+          const now = Date.now();
+          if (now - lastBackPressRef.current < 2000) {
+            CapacitorApp.exitApp().catch(() => {});
+          } else {
+            lastBackPressRef.current = now;
+            addToast('Complete your basic profile setup first, or press back again to exit.', 'info');
+          }
+          return;
+        }
+
         // 1. Overlay check
         if (imageLightboxUrlRef.current) {
           setImageLightboxUrlState(null);
@@ -1212,6 +1247,12 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const [loadingMorePosts, setLoadingMorePosts] = useState<boolean>(false);
   const [hasMorePosts, setHasMorePosts] = useState<boolean>(false);
   const nextPostsCursorRef = useRef<string | null>(null);
+  const [pendingNewPostsCount, setPendingNewPostsCount] = useState<number>(0);
+  const pendingPostIdsRef = useRef<Set<string>>(new Set());
+  const postIdsRef = useRef<Set<string>>(new Set());
+  useEffect(() => {
+    postIdsRef.current = new Set(posts.map((p) => p.id));
+  }, [posts]);
   const [feedFilter, setFeedFilter] = useState<FeedFilter>('for-you');
 
   const [users, setUsers] = useState<User[]>([]);
@@ -1227,6 +1268,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const [selectedCommunityId, setSelectedCommunityId] = useState<string | null>(initialRoute.communityId);
   const [selectedEventId, setSelectedEventId] = useState<string | null>(initialRoute.eventId);
   const [selectedPageId, setSelectedPageId] = useState<string | null>(initialRoute.pageId);
+  const selectedPageIdRef = useRef<string | null>(initialRoute.pageId);
+  useEffect(() => {
+    selectedPageIdRef.current = selectedPageId;
+  }, [selectedPageId]);
   const [selectedPageTab, setSelectedPageTab] = useState<string | null>(initialRoute.pageTab);
   const [selectedPageInboxConvId, setSelectedPageInboxConvId] = useState<string | null>(null);
   const [activeIdentity, setActiveIdentity] = useState<ActiveIdentity>({ type: 'personal' });
@@ -1234,6 +1279,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   activeIdentityRef.current = activeIdentity;
   const identitySwitchSeqRef = useRef<number>(0);
   const [managedPages, setManagedPages] = useState<ManagedPageEntry[]>([]);
+  const managedPageIdsRef = useRef<Set<string>>(new Set());
+  useEffect(() => {
+    managedPageIdsRef.current = new Set(managedPages.map((m) => m.page.id));
+  }, [managedPages]);
   const [loadingManagedPages, setLoadingManagedPages] = useState<boolean>(false);
   const [activePageNotifications, setActivePageNotifications] = useState<NotificationItem[]>([]);
   const [loadingPageNotifications, setLoadingPageNotifications] = useState<boolean>(false);
@@ -1543,6 +1592,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     try {
       const result = await fetchFeedPostsPage(authUserId || undefined, { limit: 100 });
       setPosts(result.posts);
+      postIdsRef.current = new Set(result.posts.map((p) => p.id));
+      pendingPostIdsRef.current = new Set();
+      setPendingNewPostsCount(0);
       setHasMorePosts(result.hasMore);
       nextPostsCursorRef.current = result.nextCursor;
       hasLoadedPostsRef.current = true;
@@ -1550,6 +1602,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       setLoadingPosts(false);
     }
   }, [authUserId]);
+
+  const applyPendingNewPosts = useCallback(async () => {
+    await loadPosts();
+  }, [loadPosts]);
 
   const loadMorePosts = useCallback(async () => {
     const cursor = nextPostsCursorRef.current;
@@ -1936,6 +1992,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       hasLoadedConversationsRef.current = false;
       hasLoadedNotificationsRef.current = false;
       nextPostsCursorRef.current = null;
+      pendingPostIdsRef.current = new Set();
+      setPendingNewPostsCount(0);
       setHasMorePosts(false);
       setPosts([]);
       setUsers([]);
@@ -1962,27 +2020,52 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     }
   }, [auth.authView, authUserId, loadPosts, loadUsersAndFriends]);
 
-  // Realtime Supabase Channel Subscriptions with Multi-Device Read Sync
+  // Realtime Supabase Channel Subscriptions with Scoped Channels & Buffered Feed Updates
   useEffect(() => {
     if (!authUserId) return;
 
-    // Debounced posts loader so rapid reaction/comment/update bursts do not thrash Home feed
-    let postDebounceTimer: ReturnType<typeof setTimeout> | null = null;
-    const triggerDebouncedPostLoad = () => {
-      if (postDebounceTimer) clearTimeout(postDebounceTimer);
-      postDebounceTimer = setTimeout(() => {
-        loadPosts();
-      }, 900);
-    };
-
-    // 1. Posts table changes
+    // 1. Posts table changes: buffer new inserts into a "New posts available" pill instead of reloading feed for all users
     const postChannel = supabase
-      .channel('public:posts')
+      .channel(`public:posts:${authUserId}`)
       .on(
         'postgres_changes',
-        { event: '*', schema: 'public', table: 'posts' },
-        () => {
-          triggerDebouncedPostLoad();
+        { event: 'INSERT', schema: 'public', table: 'posts' },
+        (payload) => {
+          const rec = payload.new as {
+            id?: string;
+            author_id?: string;
+            visibility?: string;
+          } | null;
+          const res = collectNewPendingPostIds({
+            currentPostIds: postIdsRef.current,
+            pendingIds: pendingPostIdsRef.current,
+            incomingPostId: rec?.id,
+            incomingAuthorId: rec?.author_id,
+            currentUserId: authUserId,
+            visibility: rec?.visibility,
+          });
+          if (res.added) {
+            pendingPostIdsRef.current = res.nextPendingIds;
+            setPendingNewPostsCount(res.nextPendingIds.size);
+          }
+        }
+      )
+      .on(
+        'postgres_changes',
+        { event: 'DELETE', schema: 'public', table: 'posts' },
+        (payload) => {
+          const oldRec = payload.old as { id?: string } | null;
+          if (!oldRec?.id) return;
+          const deletedId = oldRec.id;
+          if (pendingPostIdsRef.current.has(deletedId)) {
+            const nextPending = new Set(pendingPostIdsRef.current);
+            nextPending.delete(deletedId);
+            pendingPostIdsRef.current = nextPending;
+            setPendingNewPostsCount(nextPending.size);
+          }
+          setPosts((prev) =>
+            prev.some((p) => p.id === deletedId) ? prev.filter((p) => p.id !== deletedId) : prev
+          );
         }
       )
       .subscribe();
@@ -1996,19 +2079,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       }, 750);
     };
 
-    // 2. Messages table changes
-    const msgChannel = supabase
-      .channel('public:messages')
-      .on(
-        'postgres_changes',
-        { event: '*', schema: 'public', table: 'messages' },
-        () => {
-          triggerDebouncedConvLoad();
-        }
-      )
-      .subscribe();
-
-    // 3. Conversation members changes (authoritative read-receipt & multi-device sync)
+    // 2. Conversation members changes (authoritative read-receipt & multi-device sync, scoped to current user)
+    // Note: Active open DM threads already subscribe directly to `messages` filtered by `conversation_id` inside `useChat.ts`.
     const cmChannel = supabase
       .channel(`public:conversation_members:${authUserId}`)
       .on(
@@ -2025,7 +2097,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       )
       .subscribe();
 
-    // 4. Notifications table changes (isolated between Personal alerts and Page-mode alerts)
+    // 3. Notifications table changes (scoped strictly to recipient_id; also keeps inbox previews live)
     const notifChannel = supabase
       .channel(`public:notifications:${authUserId}`)
       .on(
@@ -2066,12 +2138,18 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
               addToast(`🔔 ${rec.title || 'ABSU Connect'}: ${rec.body}`, 'info');
             }
           }
+
+          const nType = String(rec?.type || '').toLowerCase();
+          if (nType === 'message' || nType === 'page_message') {
+            triggerDebouncedConvLoad();
+          }
+
           loadNotifications();
         }
       )
       .subscribe();
 
-    // 5. Pages realtime updates (debounced & coalesced to eliminate refresh loops)
+    // 4. Scoped Pages realtime updates (filtered & gated to avoid global fan-out reloads)
     let pageRealtimeTimer: ReturnType<typeof setTimeout> | null = null;
     let managedPagesReloadTimer: ReturnType<typeof setTimeout> | null = null;
     const dispatchPageRealtime = (table: string, payload?: any) => {
@@ -2088,29 +2166,72 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       }, 650);
     };
 
+    const handleScopedPageEvent = (table: string, payload: any) => {
+      const rec = (payload?.new || {}) as Record<string, any>;
+      const oldRec = (payload?.old || {}) as Record<string, any>;
+      const decision = shouldHandlePageRealtimeUpdate({
+        table,
+        recordPageId: rec.page_id ?? (table === 'pages' ? rec.id : null),
+        oldRecordPageId: oldRec.page_id ?? (table === 'pages' ? oldRec.id : null),
+        recordUserId: rec.user_id ?? null,
+        oldRecordUserId: oldRec.user_id ?? null,
+        managedPageIds: managedPageIdsRef.current,
+        currentUserId: authUserId,
+        activeView: activeViewRef.current,
+        selectedPageId: selectedPageIdRef.current,
+      });
+
+      if (decision.dispatchUiEvent) {
+        dispatchPageRealtime(table, payload);
+      }
+      if (decision.reloadManagedPages) {
+        triggerDebouncedManagedPages();
+      }
+    };
+
     const pagesChannel = supabase
       .channel(`public:pages:${authUserId}`)
       .on('postgres_changes', { event: '*', schema: 'public', table: 'pages' }, (payload) => {
-        dispatchPageRealtime('pages', payload);
-        triggerDebouncedManagedPages();
+        handleScopedPageEvent('pages', payload);
       })
-      .on('postgres_changes', { event: '*', schema: 'public', table: 'page_followers' }, (payload) => {
-        dispatchPageRealtime('page_followers', payload);
-      })
-      .on('postgres_changes', { event: '*', schema: 'public', table: 'page_managers' }, (payload) => {
-        dispatchPageRealtime('page_managers', payload);
-        triggerDebouncedManagedPages();
-      })
-      .on('postgres_changes', { event: '*', schema: 'public', table: 'page_conversation_reads' }, (payload) => {
-        dispatchPageRealtime('page_conversation_reads', payload);
-      })
+      .on(
+        'postgres_changes',
+        {
+          event: '*',
+          schema: 'public',
+          table: 'page_followers',
+          filter: `user_id=eq.${authUserId}`,
+        },
+        (payload) => {
+          handleScopedPageEvent('page_followers', payload);
+        }
+      )
+      .on(
+        'postgres_changes',
+        {
+          event: '*',
+          schema: 'public',
+          table: 'page_managers',
+          filter: `user_id=eq.${authUserId}`,
+        },
+        (payload) => {
+          handleScopedPageEvent('page_managers', payload);
+        }
+      )
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'page_conversation_reads' },
+        (payload) => {
+          handleScopedPageEvent('page_conversation_reads', payload);
+        }
+      )
       .subscribe();
 
-    // 6. Visibility and Window Focus Sync (throttled to prevent bursts on dialog/iframe clicks)
+    // 5. Visibility and Window Focus Sync (throttled to 60s; relies on Realtime while active)
     const onWindowFocusOrVisible = () => {
       if (document.visibilityState !== 'visible') return;
       const now = Date.now();
-      if (now - lastFocusSyncAtRef.current < 15000) return;
+      if (!shouldTriggerTimedSync(lastFocusSyncAtRef.current, now, 60_000)) return;
       lastFocusSyncAtRef.current = now;
       loadConversations();
       loadNotifications();
@@ -2118,30 +2239,19 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     window.addEventListener('visibilitychange', onWindowFocusOrVisible);
     window.addEventListener('focus', onWindowFocusOrVisible);
 
-    // 7. Resilient Polling: refresh notifications every 20s when tab is active
-    const intervalId = setInterval(() => {
-      if (document.visibilityState === 'visible') {
-        loadNotifications();
-      }
-    }, 20000);
-
     return () => {
-      if (postDebounceTimer) clearTimeout(postDebounceTimer);
       if (convDebounceTimer) clearTimeout(convDebounceTimer);
       if (pageRealtimeTimer) clearTimeout(pageRealtimeTimer);
       if (managedPagesReloadTimer) clearTimeout(managedPagesReloadTimer);
       supabase.removeChannel(postChannel);
-      supabase.removeChannel(msgChannel);
       supabase.removeChannel(cmChannel);
       supabase.removeChannel(notifChannel);
       supabase.removeChannel(pagesChannel);
       window.removeEventListener('visibilitychange', onWindowFocusOrVisible);
       window.removeEventListener('focus', onWindowFocusOrVisible);
-      clearInterval(intervalId);
     };
   }, [
     authUserId,
-    loadPosts,
     loadConversations,
     loadNotifications,
     loadManagedPages,
@@ -2151,7 +2261,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   // Tracking ref for deduplicating presence peer queries
   const lastPresenceFetchedKeyRef = useRef<string>('');
 
-  // Presence Heartbeat: refresh every 45s while visible (Authenticated users only)
+  // Presence Heartbeat: refresh every 120s while visible (60s write cooldown enforced in presenceService)
   useEffect(() => {
     if (!auth.user || auth.loading) {
       setUserPresenceMap({});
@@ -2165,7 +2275,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       if (typeof document !== 'undefined' && document.visibilityState === 'visible') {
         updateMyPresence(userId);
       }
-    }, 45000);
+    }, 120_000);
 
     const onVis = () => {
       if (document.visibilityState === 'visible') {
@@ -2180,62 +2290,68 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     };
   }, [auth.user?.id, auth.loading]);
 
-  // Realtime Presence Channel (Authenticated session only)
+  // Fetch initial presences for prioritized visible peers in bounded chunks (no global user_presence broadcast channel)
   useEffect(() => {
     if (!auth.user || auth.loading) return;
 
-    let presenceChan: ReturnType<typeof supabase.channel> | null = null;
-    try {
-      presenceChan = supabase
-        .channel(`user_presence_${auth.user.id}`)
-        .on(
-          'postgres_changes',
-          { event: '*', schema: 'public', table: 'user_presence' },
-          (payload) => {
-            const rec = payload.new as { user_id?: string; last_seen_at?: string };
-            if (rec && rec.user_id && rec.last_seen_at) {
-              setUserPresenceMap((prev) => ({
-                ...prev,
-                [rec.user_id!]: rec.last_seen_at!,
-              }));
-            }
-          }
-        )
-        .subscribe();
-    } catch {
-      // quiet fallback
-    }
-
-    return () => {
-      if (presenceChan) {
-        supabase.removeChannel(presenceChan);
-      }
-    };
-  }, [auth.user?.id, auth.loading]);
-
-  // Fetch initial presences for visible peers (Authenticated users only)
-  useEffect(() => {
-    if (!auth.user || auth.loading) return;
-
-    const ids = Array.from(
+    const prioritizedIds = Array.from(
       new Set([
-        ...users.map((u) => u.id),
         ...conversations.map((c) => c.participant?.id),
+        selectedUserId || undefined,
+        ...friends.map((f) => f.id),
+        ...users.map((u) => u.id),
       ])
-    ).filter(Boolean).sort();
+    )
+      .filter((id): id is string => Boolean(id))
+      .slice(0, 240)
+      .sort();
 
-    const idsKey = ids.join(',');
-    if (ids.length === 0 || idsKey === lastPresenceFetchedKeyRef.current) {
+    const idsKey = prioritizedIds.join(',');
+    if (prioritizedIds.length === 0 || idsKey === lastPresenceFetchedKeyRef.current) {
       return;
     }
     lastPresenceFetchedKeyRef.current = idsKey;
 
-    fetchPresences(ids).then((map) => {
+    fetchPresences(prioritizedIds).then((map) => {
       if (map && Object.keys(map).length > 0) {
         setUserPresenceMap((prev) => ({ ...prev, ...map }));
       }
     });
-  }, [users, conversations, auth.user?.id, auth.loading]);
+  }, [users, friends, conversations, selectedUserId, auth.user?.id, auth.loading]);
+
+  // Lightweight bounded refresh every 90s ONLY while tab is visible and user is viewing social/messaging screens
+  useEffect(() => {
+    if (!auth.user || auth.loading) return;
+    const isPresenceRelevantView =
+      activeView === 'messages' ||
+      activeView === 'conversation' ||
+      activeView === 'friends' ||
+      activeView === 'user-profile';
+    if (!isPresenceRelevantView) return;
+
+    const refreshBoundedPresence = () => {
+      if (typeof document !== 'undefined' && document.visibilityState !== 'visible') return;
+      const peerIds = Array.from(
+        new Set([
+          ...conversations.map((c) => c.participant?.id),
+          selectedUserId || undefined,
+          ...friends.map((f) => f.id),
+        ])
+      )
+        .filter((id): id is string => Boolean(id))
+        .slice(0, 160);
+      if (peerIds.length === 0) return;
+
+      fetchPresences(peerIds).then((map) => {
+        if (map && Object.keys(map).length > 0) {
+          setUserPresenceMap((prev) => ({ ...prev, ...map }));
+        }
+      });
+    };
+
+    const timer = setInterval(refreshBoundedPresence, 90_000);
+    return () => clearInterval(timer);
+  }, [activeView, selectedUserId, friends, conversations, auth.user?.id, auth.loading]);
 
   // Post Actions (Connected to Real Backend)
   // Global Pull-to-Refresh across ABSU Connect
@@ -3176,24 +3292,114 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   // User & Friend actions
   const updateCurrentUser = async (updated: Partial<User>) => {
-    setCurrentUser((prev) => ({ ...prev, ...updated }));
-    if (auth.user) {
-      safeStorage.setItem(`absu_onboarding_${auth.user.id}`, 'completed');
-      safeStorage.setItem(`absu_user_onboarded_${auth.user.id}`, 'true');
+    const mergedUser: User = { ...currentUser, ...updated };
+    setCurrentUser(mergedUser);
 
-      const res = await saveProfileToSupabase(auth.user.id, {
+    // Immediately keep author metadata in feed posts and comments synchronized
+    if (auth.user?.id) {
+      const uid = auth.user.id;
+      setPosts((prev) =>
+        prev.map((post) => {
+          const isPersonalPost = !post.authorAsPage && post.author?.id === uid;
+          const nextAuthor = isPersonalPost
+            ? {
+                ...post.author,
+                name: mergedUser.name,
+                avatar: mergedUser.avatar,
+                department: mergedUser.department,
+                faculty: mergedUser.faculty,
+                level: mergedUser.level,
+              }
+            : post.author;
+
+          const nextComments = Array.isArray(post.comments)
+            ? post.comments.map((c) => ({
+                ...c,
+                author:
+                  !c.authorAsPage && c.author?.id === uid
+                    ? {
+                        ...c.author,
+                        name: mergedUser.name,
+                        avatar: mergedUser.avatar,
+                        department: mergedUser.department,
+                        level: mergedUser.level,
+                      }
+                    : c.author,
+              }))
+            : post.comments;
+
+          return isPersonalPost || nextComments !== post.comments
+            ? { ...post, author: nextAuthor, comments: nextComments }
+            : post;
+        })
+      );
+
+      const { calculateProfileCompletion } = await import('../lib/profileCompletion.ts');
+      const completionCheck = calculateProfileCompletion(mergedUser, { allowBlobPreview: false });
+
+      if (completionCheck.isBasicComplete) {
+        safeStorage.setItem(`absu_onboarding_${uid}`, 'completed');
+        safeStorage.setItem(`absu_user_onboarded_${uid}`, 'true');
+      }
+
+      try {
+        const metaPayload: Record<string, unknown> = {
+          full_name: mergedUser.name,
+          name: mergedUser.name,
+          department: mergedUser.department,
+          faculty: mergedUser.faculty,
+          level: mergedUser.level,
+          campus: mergedUser.campus,
+          bio: mergedUser.bio,
+          interests: mergedUser.interests,
+          avatar_url: mergedUser.avatar,
+          cover_url: mergedUser.coverUrl || '',
+          cover_asset_id: mergedUser.coverAssetId || '',
+          hometown: mergedUser.hometown || '',
+          birthday: mergedUser.birthday || '',
+          birthday_visibility: mergedUser.birthdayVisibility || 'friends',
+          occupation: mergedUser.occupation || '',
+          workplace: mergedUser.workplace || '',
+          work_description: mergedUser.workDescription || '',
+          website: mergedUser.website || '',
+          social_links: mergedUser.socialLinks || {},
+          basic_profile_completed: completionCheck.isBasicComplete,
+        };
+        if (completionCheck.isBasicComplete) {
+          metaPayload.onboarding_completed = true;
+          metaPayload.onboarding_stage = 'completed';
+        }
+        await supabase.auth.updateUser({ data: metaPayload });
+      } catch {
+        // Non-fatal metadata sync
+      }
+
+      const res = await saveProfileToSupabase(uid, {
         fullName: updated.name,
         department: updated.department,
         faculty: updated.faculty,
         level: updated.level,
         campus: updated.campus,
         bio: updated.bio,
+        interests: updated.interests,
         avatarUrl: updated.avatar,
         avatarAssetId: updated.avatarAssetId,
+        coverUrl: updated.coverUrl,
+        coverAssetId: updated.coverAssetId,
+        hometown: updated.hometown,
+        birthday: updated.birthday,
+        birthdayVisibility: updated.birthdayVisibility,
+        occupation: updated.occupation,
+        workplace: updated.workplace,
+        workDescription: updated.workDescription,
+        website: updated.website,
+        socialLinks: updated.socialLinks,
+        basicProfileCompleted: completionCheck.isBasicComplete,
+        onboardingStage: completionCheck.isBasicComplete ? 'completed' : undefined,
       });
       if (res.success) {
         addToast('Profile updated in Supabase', 'success');
-        auth.refreshProfile();
+        await auth.refreshProfile();
       } else {
         addToast(res.error || 'Failed to update profile.', 'warning');
       }
@@ -3678,6 +3884,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         hasMorePosts,
         loadMorePosts,
         refreshPosts: loadPosts,
+        pendingNewPostsCount,
+        applyPendingNewPosts,
         feedFilter,
         setFeedFilter,
         createPost,

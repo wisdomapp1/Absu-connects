@@ -5,6 +5,7 @@ import { callAudio } from '../lib/callAudioSynthesizer.ts';
 import { checkMediaPermission, checkDeviceAvailability } from '../utils/permissionUtils.ts';
 import { MediaPermissionModal } from '../components/calls/MediaPermissionModal.tsx';
 import { createRealNotification } from '../lib/notificationService.ts';
+import { fetchOptionalApi } from '../lib/realtimeScaling.ts';
 import type {
   CallType,
   CallParticipant,
@@ -153,9 +154,9 @@ export const CallProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
   // Securely query dynamic ICE servers on startup (with instant default fallback)
   useEffect(() => {
-    fetch('/api/webrtc/ice-servers')
+    fetchOptionalApi('/api/webrtc/ice-servers')
       .then((res) => {
-        if (!res.ok || !res.headers.get('content-type')?.includes('application/json')) {
+        if (!res || !res.ok || !res.headers.get('content-type')?.includes('application/json')) {
           return null;
         }
         return res.json();

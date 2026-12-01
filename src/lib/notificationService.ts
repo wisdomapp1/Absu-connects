@@ -1,4 +1,5 @@
 import { supabase } from './supabase.ts';
+import { fetchOptionalApi } from './realtimeScaling.ts';
 import type { NotificationItem, NotificationType } from '../types/index.ts';
 import { mapProfileRowToUser, SupabaseProfileRow } from './profileService.ts';
 import { formatTimeAgo } from './postService.ts';
@@ -215,10 +216,10 @@ export async function fetchUserNotifications(
     // 1. Try server endpoint first (guaranteed admin access without RLS restrictions)
     try {
       const headers = await getAuthHeaders(false);
-      const serverRes = await fetch(`/api/notifications/user/${encodeURIComponent(currentUserId)}`, {
+      const serverRes = await fetchOptionalApi(`/api/notifications/user/${encodeURIComponent(currentUserId)}`, {
         headers,
       });
-      const json = serverRes.ok ? await parseApiJson(serverRes) : null;
+      const json = serverRes?.ok ? await parseApiJson(serverRes) : null;
       if (json?.success && Array.isArray(json.notifications)) {
         rawRows = json.notifications;
       }
@@ -752,7 +753,7 @@ export async function createRealNotification(params: {
 
     // 1. Dispatch through server-authoritative endpoint (bypasses RLS & triggers Web Push)
     const headers = await getAuthHeaders(true);
-    const serverRes = await fetch('/api/notifications/create', {
+    const serverRes = await fetchOptionalApi('/api/notifications/create', {
       method: 'POST',
       headers,
       body: JSON.stringify({
@@ -775,13 +776,13 @@ export async function createRealNotification(params: {
 
     let serverJson: any = null;
     try {
-      const ct = serverRes.headers.get('content-type') || '';
-      if (ct.includes('application/json')) {
+      const ct = serverRes?.headers.get('content-type') || '';
+      if (serverRes && ct.includes('application/json')) {
         serverJson = await serverRes.json().catch(() => null);
       }
     } catch {}
 
-    if (serverRes.ok && serverJson?.success) {
+    if (serverRes?.ok && serverJson?.success) {
       creationSuccess = true;
     } else {
       // 2. Client-side fallback when Express API isn't mounted (e.g., Vercel static SPA / Capacitor APK)
@@ -866,7 +867,7 @@ export async function createOrUpdateConversationNotification(params: {
     let serverHandled = false;
 
     try {
-      const res = await fetch('/api/notifications/create-or-update-message', {
+      const res = await fetchOptionalApi('/api/notifications/create-or-update-message', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -880,8 +881,8 @@ export async function createOrUpdateConversationNotification(params: {
           type: resolvedType,
         }),
       });
-      const ct = res.headers.get('content-type') || '';
-      if (res.ok && ct.includes('application/json')) {
+      const ct = res?.headers.get('content-type') || '';
+      if (res && res.ok && ct.includes('application/json')) {
         const json = await res.json().catch(() => null);
         serverHandled = Boolean(json?.success);
       }
@@ -970,7 +971,7 @@ export async function markConversationNotificationsAsRead(
     await query;
 
     // 2. Server-side resolution
-    fetch('/api/notifications/resolve-conversation', {
+    fetchOptionalApi('/api/notifications/resolve-conversation', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -994,11 +995,11 @@ export async function triggerWelcomeDiscoveryNotification(userId: string): Promi
   if (!userId || !isValidUuid(userId)) return;
   try {
     const headers = await getAuthHeaders(true);
-    const res = await fetch('/api/notifications/welcome-discovery', {
+    const res = await fetchOptionalApi('/api/notifications/welcome-discovery', {
       method: 'POST',
       headers,
       body: JSON.stringify({ userId }),
-    }).catch(() => null);
+    });
     const json = res?.ok ? await parseApiJson(res) : null;
     if (json?.success) return;
 
@@ -1017,11 +1018,11 @@ export async function checkDiscoveryInactivityReminder(userId: string): Promise<
   if (!userId || !isValidUuid(userId)) return;
   try {
     const headers = await getAuthHeaders(true);
-    const res = await fetch('/api/notifications/check-discovery-reminder', {
+    const res = await fetchOptionalApi('/api/notifications/check-discovery-reminder', {
       method: 'POST',
       headers,
       body: JSON.stringify({ userId }),
-    }).catch(() => null);
+    });
     const json = res?.ok ? await parseApiJson(res) : null;
     if (json?.success) return;
 
@@ -1041,7 +1042,7 @@ export async function markRealNotificationAsRead(
 ): Promise<{ success: boolean; error?: string }> {
   try {
     const headers = await getAuthHeaders(true);
-    fetch('/api/notifications/mark-read', {
+    fetchOptionalApi('/api/notifications/mark-read', {
       method: 'POST',
       headers,
       body: JSON.stringify({ notificationId }),
@@ -1067,7 +1068,7 @@ export async function markAllRealNotificationsAsRead(
 ): Promise<{ success: boolean; error?: string }> {
   try {
     const headers = await getAuthHeaders(true);
-    fetch('/api/notifications/mark-all-read', {
+    fetchOptionalApi('/api/notifications/mark-all-read', {
       method: 'POST',
       headers,
       body: JSON.stringify({ userId: currentUserId }),

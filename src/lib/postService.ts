@@ -1,4 +1,5 @@
 import { supabase } from './supabase.ts';
+import { fetchOptionalApi } from './realtimeScaling.ts';
 import type { User, Post, Comment, PostCategory, PostAudience, PostMediaItem } from '../types/index.ts';
 import { mapProfileRowToUser, SupabaseProfileRow } from './profileService.ts';
 import {
@@ -456,7 +457,7 @@ export async function parseApiJson(res: Response | null): Promise<any | null> {
 export async function fetchModeratedPostIds(): Promise<Set<string>> {
   const moderatedSet = new Set<string>();
   try {
-    const modRes = await fetch('/api/content/moderated-posts').catch(() => null);
+    const modRes = await fetchOptionalApi('/api/content/moderated-posts');
     if (modRes && modRes.ok) {
       const modData = await parseApiJson(modRes);
       if (modData?.success && modData.moderated) {
@@ -704,7 +705,7 @@ export async function fetchSavedPostsWithStatus(
       // Fallback to server route if web backend is active
       const headers = await getOptionalAuthHeaders();
       if (headers.Authorization) {
-        const apiRes = await fetch('/api/posts/saved', { headers }).catch(() => null);
+        const apiRes = await fetchOptionalApi('/api/posts/saved', { headers });
         const json = apiRes?.ok ? await parseApiJson(apiRes) : null;
         if (json?.success && Array.isArray(json.posts)) {
           const rows = json.posts as SupabasePostRow[];
@@ -775,9 +776,10 @@ export async function fetchCommunityPostsFromSupabase(
   if (!communityId) return [];
   try {
     const headers = await getOptionalAuthHeaders();
-    const apiRes = await fetch(`/api/posts/community/${encodeURIComponent(communityId)}?limit=100`, {
-      headers,
-    }).catch(() => null);
+    const apiRes = await fetchOptionalApi(
+      `/api/posts/community/${encodeURIComponent(communityId)}?limit=100`,
+      { headers }
+    );
     const json = apiRes?.ok ? await parseApiJson(apiRes) : null;
     if (json?.success && Array.isArray(json.posts)) {
       const rows = json.posts as SupabasePostRow[];
@@ -839,7 +841,7 @@ export async function fetchFeedPostsPage(
     const params = new URLSearchParams({ limit: String(limit) });
     if (before) params.set('before', before);
 
-    const apiRes = await fetch(`/api/posts/feed?${params.toString()}`, { headers }).catch(() => null);
+    const apiRes = await fetchOptionalApi(`/api/posts/feed?${params.toString()}`, { headers });
     const json = apiRes?.ok ? await parseApiJson(apiRes) : null;
     if (json?.success && Array.isArray(json.posts)) {
       const postRows = json.posts as SupabasePostRow[];
@@ -932,9 +934,7 @@ export async function fetchSinglePostById(
 
   try {
     const headers = await getOptionalAuthHeaders();
-    const apiRes = await fetch(`/api/posts/${encodeURIComponent(postId)}`, { headers }).catch(
-      () => null
-    );
+    const apiRes = await fetchOptionalApi(`/api/posts/${encodeURIComponent(postId)}`, { headers });
 
     // Only honor API responses that are genuine JSON payloads from Express.
     // On static hosts like Vercel, `/api/posts/:id` returns HTML 404 — fall through to Supabase!
@@ -1036,9 +1036,10 @@ export async function fetchUserPosts(targetUserId: string, currentUserId?: strin
   if (!targetUserId) return [];
   try {
     const headers = await getOptionalAuthHeaders();
-    const apiRes = await fetch(`/api/posts/user/${encodeURIComponent(targetUserId)}?limit=100`, {
-      headers,
-    }).catch(() => null);
+    const apiRes = await fetchOptionalApi(
+      `/api/posts/user/${encodeURIComponent(targetUserId)}?limit=100`,
+      { headers }
+    );
     const json = apiRes?.ok ? await parseApiJson(apiRes) : null;
     if (json?.success && Array.isArray(json.posts)) {
       const postRows = json.posts as SupabasePostRow[];

@@ -1,4 +1,5 @@
 import { supabase } from './supabase.ts';
+import { fetchOptionalApi } from './realtimeScaling.ts';
 import { isCloudinaryConfigured } from './cloudinaryService.ts';
 
 export interface AdminStats {
@@ -428,7 +429,7 @@ export async function fetchAdminStats(): Promise<{
 }> {
   try {
     const headers = await getAuthHeader();
-    const res = await fetch('/api/admin/stats', { headers }).catch(() => null);
+    const res = await fetchOptionalApi('/api/admin/stats', { headers });
     const json = await parseApiJson(res);
     if (res && json) {
       return json;
@@ -532,7 +533,7 @@ export async function fetchAdminUsers(params?: {
     if (params?.page) query.set('page', String(params.page));
     if (params?.limit) query.set('limit', String(params.limit));
 
-    const res = await fetch(`/api/admin/users?${query.toString()}`, { headers }).catch(() => null);
+    const res = await fetchOptionalApi(`/api/admin/users?${query.toString()}`, { headers });
     const json = await parseApiJson(res);
     if (res && json) return json;
 
@@ -599,7 +600,7 @@ export async function fetchAdminUserDetail(userId: string): Promise<{
 }> {
   try {
     const headers = await getAuthHeader();
-    const res = await fetch(`/api/admin/users/${userId}`, { headers }).catch(() => null);
+    const res = await fetchOptionalApi(`/api/admin/users/${userId}`, { headers });
     const json = await parseApiJson(res);
     if (res && json) return json;
 
@@ -660,11 +661,11 @@ export async function updateAdminUserStatus(
 ): Promise<{ success: boolean; message?: string; error?: string }> {
   try {
     const headers = await getAuthHeader();
-    const res = await fetch(`/api/admin/users/${userId}/status`, {
+    const res = await fetchOptionalApi(`/api/admin/users/${userId}/status`, {
       method: 'POST',
       headers: { ...headers, 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
-    }).catch(() => null);
+    });
     const json = await parseApiJson(res);
     if (!res || !json) return { success: false, error: STATIC_ADMIN_UNAVAILABLE_MSG };
     return json;
@@ -682,11 +683,11 @@ export async function sendAdminUserWarning(
 ): Promise<{ success: boolean; message?: string; error?: string }> {
   try {
     const headers = await getAuthHeader();
-    const res = await fetch(`/api/admin/users/${userId}/warn`, {
+    const res = await fetchOptionalApi(`/api/admin/users/${userId}/warn`, {
       method: 'POST',
       headers: { ...headers, 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
-    }).catch(() => null);
+    });
     const json = await parseApiJson(res);
     if (!res || !json) return { success: false, error: STATIC_ADMIN_UNAVAILABLE_MSG };
     return json;
@@ -704,11 +705,11 @@ export async function triggerAdminPasswordRecovery(
 ): Promise<{ success: boolean; message?: string; error?: string }> {
   try {
     const headers = await getAuthHeader();
-    const res = await fetch(`/api/admin/users/${userId}/password-recovery`, {
+    const res = await fetchOptionalApi(`/api/admin/users/${userId}/password-recovery`, {
       method: 'POST',
       headers: { ...headers, 'Content-Type': 'application/json' },
       body: JSON.stringify({ email }),
-    }).catch(() => null);
+    });
     const json = await parseApiJson(res);
     if (!res || !json) return { success: false, error: STATIC_ADMIN_UNAVAILABLE_MSG };
     return json;
@@ -726,11 +727,11 @@ export async function permanentlyDeleteUserAccount(
 ): Promise<{ success: boolean; message?: string; error?: string }> {
   try {
     const headers = await getAuthHeader();
-    const res = await fetch(`/api/admin/users/${userId}/delete`, {
+    const res = await fetchOptionalApi(`/api/admin/users/${userId}/delete`, {
       method: 'POST',
       headers: { ...headers, 'Content-Type': 'application/json' },
       body: JSON.stringify({ confirmationText }),
-    }).catch(() => null);
+    });
     const json = await parseApiJson(res);
     if (!res || !json) return { success: false, error: STATIC_ADMIN_UNAVAILABLE_MSG };
     return json;
@@ -750,7 +751,7 @@ export async function fetchAdminInvitations(): Promise<{
 }> {
   try {
     const headers = await getAuthHeader();
-    const res = await fetch('/api/admin/invitations', { headers }).catch(() => null);
+    const res = await fetchOptionalApi('/api/admin/invitations', { headers });
     const json = await parseApiJson(res);
     if (!res || !json) {
       return { success: true, invitations: [], staticHostMode: true };
@@ -766,11 +767,11 @@ export async function createAdminInvitation(
 ): Promise<{ success: boolean; message?: string; error?: string }> {
   try {
     const headers = await getAuthHeader();
-    const res = await fetch('/api/admin/invitations', {
+    const res = await fetchOptionalApi('/api/admin/invitations', {
       method: 'POST',
       headers: { ...headers, 'Content-Type': 'application/json' },
       body: JSON.stringify({ email }),
-    }).catch(() => null);
+    });
     const json = await parseApiJson(res);
     if (!res || !json) return { success: false, error: STATIC_ADMIN_UNAVAILABLE_MSG };
     return json;
@@ -784,10 +785,10 @@ export async function resendAdminInvitation(
 ): Promise<{ success: boolean; message?: string; error?: string }> {
   try {
     const headers = await getAuthHeader();
-    const res = await fetch(`/api/admin/invitations/${id}/resend`, {
+    const res = await fetchOptionalApi(`/api/admin/invitations/${id}/resend`, {
       method: 'POST',
       headers,
-    }).catch(() => null);
+    });
     const json = await parseApiJson(res);
     if (!res || !json) return { success: false, error: STATIC_ADMIN_UNAVAILABLE_MSG };
     return json;
@@ -806,7 +807,7 @@ export async function fetchAdminReports(status = 'all'): Promise<{
 }> {
   try {
     const headers = await getAuthHeader();
-    const res = await fetch(`/api/admin/reports?status=${encodeURIComponent(status)}`, { headers }).catch(() => null);
+    const res = await fetchOptionalApi(`/api/admin/reports?status=${encodeURIComponent(status)}`, { headers });
     const json = await parseApiJson(res);
     if (res && json) return json;
 
@@ -846,11 +847,11 @@ export async function updateAdminReport(
 ): Promise<{ success: boolean; message?: string; error?: string }> {
   try {
     const headers = await getAuthHeader();
-    const res = await fetch(`/api/admin/reports/${id}`, {
+    const res = await fetchOptionalApi(`/api/admin/reports/${id}`, {
       method: 'PATCH',
       headers: { ...headers, 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
-    }).catch(() => null);
+    });
     const json = await parseApiJson(res);
     if (res && json) return json;
 
@@ -878,7 +879,7 @@ export async function fetchAdminPosts(search?: string): Promise<{
   try {
     const headers = await getAuthHeader();
     const query = search ? `?search=${encodeURIComponent(search)}` : '';
-    const res = await fetch(`/api/admin/content/posts${query}`, { headers }).catch(() => null);
+    const res = await fetchOptionalApi(`/api/admin/content/posts${query}`, { headers });
     const json = await parseApiJson(res);
     if (res && json) return json;
 
@@ -935,11 +936,11 @@ export async function moderateAdminPost(
 ): Promise<{ success: boolean; message?: string; error?: string }> {
   try {
     const headers = await getAuthHeader();
-    const res = await fetch(`/api/admin/content/posts/${id}/moderate`, {
+    const res = await fetchOptionalApi(`/api/admin/content/posts/${id}/moderate`, {
       method: 'POST',
       headers: { ...headers, 'Content-Type': 'application/json' },
       body: JSON.stringify({ action, reason }),
-    }).catch(() => null);
+    });
     const json = await parseApiJson(res);
     if (res && json) return json;
 
@@ -973,7 +974,7 @@ export async function fetchAdminAnnouncements(): Promise<{
 }> {
   try {
     const headers = await getAuthHeader();
-    const res = await fetch('/api/admin/announcements', { headers }).catch(() => null);
+    const res = await fetchOptionalApi('/api/admin/announcements', { headers });
     const json = await parseApiJson(res);
     if (res && json) return json;
 
@@ -1018,11 +1019,11 @@ export async function createAdminAnnouncement(payload: {
 }): Promise<{ success: boolean; announcement?: AdminAnnouncement; error?: string }> {
   try {
     const headers = await getAuthHeader();
-    const res = await fetch('/api/admin/announcements', {
+    const res = await fetchOptionalApi('/api/admin/announcements', {
       method: 'POST',
       headers: { ...headers, 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
-    }).catch(() => null);
+    });
     const json = await parseApiJson(res);
     if (res && json) return json;
 
@@ -1067,10 +1068,10 @@ export async function deleteAdminAnnouncement(
 ): Promise<{ success: boolean; error?: string }> {
   try {
     const headers = await getAuthHeader();
-    const res = await fetch(`/api/admin/announcements/${id}`, {
+    const res = await fetchOptionalApi(`/api/admin/announcements/${id}`, {
       method: 'DELETE',
       headers,
-    }).catch(() => null);
+    });
     const json = await parseApiJson(res);
     if (res && json) return json;
 
@@ -1093,7 +1094,7 @@ export async function fetchAdminSystemStatus(): Promise<{
 }> {
   try {
     const headers = await getAuthHeader();
-    const res = await fetch('/api/admin/system/status', { headers }).catch(() => null);
+    const res = await fetchOptionalApi('/api/admin/system/status', { headers });
     const json = await parseApiJson(res);
     if (res && json) return json;
 
@@ -1151,7 +1152,7 @@ export async function fetchAdminAuditLogs(limit = 50): Promise<{
 }> {
   try {
     const headers = await getAuthHeader();
-    const res = await fetch(`/api/admin/audit-logs?limit=${limit}`, { headers }).catch(() => null);
+    const res = await fetchOptionalApi(`/api/admin/audit-logs?limit=${limit}`, { headers });
     const json = await parseApiJson(res);
     if (!res || !json) {
       return { success: true, logs: [], total: 0, staticHostMode: true };
@@ -1173,7 +1174,7 @@ export async function fetchAdminPlatformSettings(): Promise<{
 }> {
   try {
     const headers = await getAuthHeader();
-    const res = await fetch('/api/admin/settings', { headers }).catch(() => null);
+    const res = await fetchOptionalApi('/api/admin/settings', { headers });
     const json = await parseApiJson(res);
     if (res && json) return json;
 
@@ -1201,11 +1202,11 @@ export async function updateAdminPlatformSettings(
 ): Promise<{ success: boolean; settings?: PlatformSettings; error?: string }> {
   try {
     const headers = await getAuthHeader();
-    const res = await fetch('/api/admin/settings', {
+    const res = await fetchOptionalApi('/api/admin/settings', {
       method: 'POST',
       headers: { ...headers, 'Content-Type': 'application/json' },
       body: JSON.stringify(settings),
-    }).catch(() => null);
+    });
     const json = await parseApiJson(res);
     if (!res || !json) return { success: false, error: STATIC_ADMIN_UNAVAILABLE_MSG };
     return json;
@@ -1232,7 +1233,7 @@ export async function fetchPublicPlatformBanner(): Promise<{
   };
 } | null> {
   try {
-    const res = await fetch('/api/platform/banner').catch(() => null);
+    const res = await fetchOptionalApi('/api/platform/banner');
     if (!res || !res.ok) return null;
     return await parseApiJson(res);
   } catch {
@@ -1256,9 +1257,9 @@ export async function fetchAdminAnonymousSubmissions(
 }> {
   try {
     const headers = await getAuthHeader();
-    const res = await fetch(`/api/admin/anonymous/submissions?status=${status}`, {
+    const res = await fetchOptionalApi(`/api/admin/anonymous/submissions?status=${status}`, {
       headers,
-    }).catch(() => null);
+    });
     const json = await parseApiJson(res);
     if (res && json) {
       if (!res.ok) {
@@ -1304,14 +1305,14 @@ export async function reviewAdminAnonymousSubmission(
 ): Promise<{ success: boolean; message?: string; postId?: string; error?: string }> {
   try {
     const headers = await getAuthHeader();
-    const res = await fetch('/api/admin/anonymous/review', {
+    const res = await fetchOptionalApi('/api/admin/anonymous/review', {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
         ...headers,
       },
       body: JSON.stringify({ submissionId, decision, rejectionReason }),
-    }).catch(() => null);
+    });
     const json = await parseApiJson(res);
     if (res && json) {
       if (!res.ok) {
@@ -1350,13 +1351,13 @@ export async function approveAllAdminAnonymousSubmissions(): Promise<{
 }> {
   try {
     const headers = await getAuthHeader();
-    const res = await fetch('/api/admin/anonymous/approve-all', {
+    const res = await fetchOptionalApi('/api/admin/anonymous/approve-all', {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
         ...headers,
       },
-    }).catch(() => null);
+    });
     const json = await parseApiJson(res);
     if (res && json) {
       if (!res.ok) {

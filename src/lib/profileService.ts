@@ -1,4 +1,6 @@
 import { supabase } from './supabase.ts';
+import { fetchOptionalApi } from './realtimeScaling.ts';
+import { calculateProfileCompletion } from './profileCompletion.ts';
 import type { User } from '../types/index.ts';
 
 export interface SupabaseProfileRow {
@@ -8,48 +10,177 @@ export interface SupabaseProfileRow {
   avatar_url?: string | null;
   avatar_asset_id?: string | null;
   department?: string | null;
+  faculty?: string | null;
   level?: string | null;
   campus?: string | null;
   bio?: string | null;
+  interests?: string[] | null;
+  cover_url?: string | null;
+  cover_asset_id?: string | null;
+  basic_profile_completed?: boolean | null;
+  onboarding_stage?: string | null;
+  hometown?: string | null;
+  birthday?: string | null;
+  birthday_visibility?: string | null;
+  occupation?: string | null;
+  workplace?: string | null;
+  work_description?: string | null;
+  website?: string | null;
+  social_links?: Record<string, string | undefined> | null;
   created_at?: string | null;
   updated_at?: string | null;
 }
 
 /**
- * Maps a real Supabase `profiles` database row into the frontend `User` interface
+ * Maps a real Supabase `profiles` database row into the frontend `User` interface.
+ * Optionally merges authenticated `user_metadata` for own-profile enhancement fields
+ * when optional columns have not yet been migrated on `public.profiles`.
  */
 export function mapProfileRowToUser(
   row: SupabaseProfileRow,
   authEmail?: string | null,
-  relationshipState: User['relationshipState'] = 'none'
+  relationshipState: User['relationshipState'] = 'none',
+  ownUserMetadata?: Record<string, any> | null
 ): User & { onboardingCompleted: boolean } {
+  const metaName =
+    typeof ownUserMetadata?.full_name === 'string' && ownUserMetadata.full_name.trim()
+      ? ownUserMetadata.full_name.trim()
+      : typeof ownUserMetadata?.name === 'string' && ownUserMetadata.name.trim()
+      ? ownUserMetadata.name.trim()
+      : '';
+
   const name =
     row.display_name?.trim() ||
+    metaName ||
     (row.username ? `@${row.username}` : (authEmail ? authEmail.split('@')[0] : 'ABSU Student'));
+
+  const metaAvatar =
+    typeof ownUserMetadata?.avatar_url === 'string' && ownUserMetadata.avatar_url.trim()
+      ? ownUserMetadata.avatar_url.trim()
+      : '';
 
   const avatar =
     row.avatar_url ||
+    metaAvatar ||
     `https://api.dicebear.com/7.x/initials/svg?seed=${encodeURIComponent(name)}&backgroundColor=6d45d9&textColor=ffffff`;
 
-  const level = row.level || '100 Level';
-  const campus = row.campus || 'Uturu (Main Campus)';
-  const department = row.department || 'Undergraduate Student';
-  const faculty = 'Abia State University';
-  const bio = row.bio || '';
-  const interests: string[] = [];
+  const metaLevel =
+    typeof ownUserMetadata?.level === 'string' ? ownUserMetadata.level.trim() : '';
+  const level = row.level?.trim() || metaLevel || '';
 
-  const handle = row.username ? (row.username.startsWith('@') ? row.username : `@${row.username}`) : `@${name.toLowerCase().replace(/[^a-z0-9_]/g, '')}`;
+  const campus = row.campus?.trim() || 'Uturu (Main Campus)';
+  const department = row.department?.trim() || 'Undergraduate Student';
 
-  const onboardingCompleted = Boolean(
-    (row.department && row.department !== 'Undergraduate Student') ||
-    (row.bio && row.bio.trim().length > 0) ||
-    row.avatar_url
+  const metaFaculty =
+    typeof ownUserMetadata?.faculty === 'string' ? ownUserMetadata.faculty.trim() : '';
+  const faculty = row.faculty?.trim() || metaFaculty || 'Abia State University';
+
+  const bio = row.bio ?? '';
+
+  const metaInterests = Array.isArray(ownUserMetadata?.interests)
+    ? ownUserMetadata.interests.filter((x: unknown): x is string => typeof x === 'string' && x.trim().length > 0)
+    : [];
+  const rowInterests = Array.isArray(row.interests)
+    ? row.interests.filter((x): x is string => typeof x === 'string' && x.trim().length > 0)
+    : [];
+  const interests = rowInterests.length > 0 ? rowInterests : metaInterests;
+
+  const coverUrl =
+    row.cover_url?.trim() ||
+    (typeof ownUserMetadata?.cover_url === 'string' ? ownUserMetadata.cover_url.trim() : '') ||
+    undefined;
+  const coverAssetId =
+    row.cover_asset_id ||
+    (typeof ownUserMetadata?.cover_asset_id === 'string' ? ownUserMetadata.cover_asset_id : undefined);
+
+  const handle = row.username
+    ? (row.username.startsWith('@') ? row.username : `@${row.username}`)
+    : `@${name.toLowerCase().replace(/[^a-z0-9_]/g, '') || 'student'}`;
+
+  const completion = calculateProfileCompletion(
+    {
+      avatar,
+      name,
+      department,
+      faculty,
+      level,
+      bio,
+      interests,
+      coverUrl,
+    },
+    { allowBlobPreview: false }
   );
+
+  const rawStage = row.onboarding_stage || ownUserMetadata?.onboarding_stage;
+  const onboardingStage: User['onboardingStage'] =
+    rawStage === 'optional' || rawStage === 'basic' || rawStage === 'completed'
+      ? rawStage
+      : completion.isBasicComplete
+      ? 'completed'
+      : 'basic';
+
+  const basicProfileCompleted = Boolean(row.basic_profile_completed) || completion.isBasicComplete;
+
+  const rawHometown =
+    row.hometown?.trim() ||
+    (typeof ownUserMetadata?.hometown === 'string' ? ownUserMetadata.hometown.trim() : '');
+  const rawBirthday =
+    row.birthday?.trim() ||
+    (typeof ownUserMetadata?.birthday === 'string' ? ownUserMetadata.birthday.trim() : '');
+  const rawBdayVis =
+    row.birthday_visibility ||
+    (typeof ownUserMetadata?.birthday_visibility === 'string'
+      ? ownUserMetadata.birthday_visibility
+      : undefined);
+  const birthdayVisibility: User['birthdayVisibility'] =
+    rawBdayVis === 'public' || rawBdayVis === 'friends' || rawBdayVis === 'only_me'
+      ? rawBdayVis
+      : 'friends';
+  const rawOccupation =
+    row.occupation?.trim() ||
+    (typeof ownUserMetadata?.occupation === 'string' ? ownUserMetadata.occupation.trim() : '');
+  const rawWorkplace =
+    row.workplace?.trim() ||
+    (typeof ownUserMetadata?.workplace === 'string' ? ownUserMetadata.workplace.trim() : '');
+  const rawWorkDescription =
+    row.work_description?.trim() ||
+    (typeof ownUserMetadata?.work_description === 'string'
+      ? ownUserMetadata.work_description.trim()
+      : '');
+  const rawWebsite =
+    row.website?.trim() ||
+    (typeof ownUserMetadata?.website === 'string' ? ownUserMetadata.website.trim() : '');
+  const rawSocialSource =
+    row.social_links && typeof row.social_links === 'object'
+      ? row.social_links
+      : ownUserMetadata?.social_links && typeof ownUserMetadata.social_links === 'object'
+      ? ownUserMetadata.social_links
+      : null;
+  const socialLinks = rawSocialSource
+    ? {
+        ...(typeof rawSocialSource.x === 'string' && rawSocialSource.x.trim()
+          ? { x: rawSocialSource.x.trim() }
+          : {}),
+        ...(typeof rawSocialSource.instagram === 'string' && rawSocialSource.instagram.trim()
+          ? { instagram: rawSocialSource.instagram.trim() }
+          : {}),
+        ...(typeof rawSocialSource.linkedin === 'string' && rawSocialSource.linkedin.trim()
+          ? { linkedin: rawSocialSource.linkedin.trim() }
+          : {}),
+        ...(typeof rawSocialSource.github === 'string' && rawSocialSource.github.trim()
+          ? { github: rawSocialSource.github.trim() }
+          : {}),
+      }
+    : undefined;
+  const hasSocialLinks = Boolean(socialLinks && Object.keys(socialLinks).length > 0);
 
   return {
     id: row.id,
     name,
     avatar,
+    avatarAssetId: row.avatar_asset_id || undefined,
+    coverUrl,
+    coverAssetId,
     handle,
     department,
     faculty,
@@ -58,8 +189,19 @@ export function mapProfileRowToUser(
     bio,
     interests,
     isVerified: false,
+    basicProfileCompleted,
+    onboardingStage,
+    createdAt: row.created_at || undefined,
+    ...(rawHometown ? { hometown: rawHometown } : {}),
+    ...(rawBirthday ? { birthday: rawBirthday } : {}),
+    birthdayVisibility,
+    ...(rawOccupation ? { occupation: rawOccupation } : {}),
+    ...(rawWorkplace ? { workplace: rawWorkplace } : {}),
+    ...(rawWorkDescription ? { workDescription: rawWorkDescription } : {}),
+    ...(rawWebsite ? { website: rawWebsite } : {}),
+    ...(hasSocialLinks ? { socialLinks } : {}),
     relationshipState,
-    onboardingCompleted,
+    onboardingCompleted: basicProfileCompleted,
   };
 }
 
@@ -68,7 +210,8 @@ export function mapProfileRowToUser(
  */
 export async function fetchProfileById(
   userId: string,
-  authEmail?: string | null
+  authEmail?: string | null,
+  ownUserMetadata?: Record<string, any> | null
 ): Promise<(User & { onboardingCompleted: boolean }) | null> {
   try {
     const { data, error } = await supabase
@@ -86,7 +229,12 @@ export async function fetchProfileById(
       return null;
     }
 
-    return mapProfileRowToUser(data as SupabaseProfileRow, authEmail, 'self');
+    return mapProfileRowToUser(
+      data as SupabaseProfileRow,
+      authEmail,
+      'self',
+      ownUserMetadata
+    );
   } catch (err) {
     console.warn('Unexpected error fetching profile:', err);
     return null;
@@ -136,9 +284,9 @@ export async function fetchDiscoverProfilesPage(options: {
       // Optional auth header
     }
 
-    const res = await fetch(`/api/users/discover?${params.toString()}`, { headers });
-    const contentType = res.headers.get('content-type') || '';
-    if (res.ok && contentType.includes('application/json')) {
+    const res = await fetchOptionalApi(`/api/users/discover?${params.toString()}`, { headers });
+    const contentType = res?.headers.get('content-type') || '';
+    if (res && res.ok && contentType.includes('application/json')) {
       const data = await res.json();
       if (data?.success && Array.isArray(data.profiles)) {
         const mapped = data.profiles.map((row: SupabaseProfileRow & { relationship_state?: User['relationshipState'] }) =>
@@ -253,7 +401,9 @@ export async function searchProfiles(
 }
 
 /**
- * Save / Update student profile in Supabase profiles table
+ * Save / Update student profile in Supabase profiles table.
+ * Attempts extended columns (faculty, interests, cover_url, cover_asset_id, basic_profile_completed, onboarding_stage)
+ * and gracefully falls back to core columns if the SQL migration has not been applied yet.
  */
 export async function saveProfileToSupabase(
   userId: string,
@@ -269,45 +419,130 @@ export async function saveProfileToSupabase(
     interests?: string[];
     avatarUrl?: string;
     avatarAssetId?: string;
+    coverUrl?: string;
+    coverAssetId?: string;
+    basicProfileCompleted?: boolean;
+    onboardingStage?: 'basic' | 'optional' | 'completed';
+    hometown?: string;
+    birthday?: string;
+    birthdayVisibility?: 'public' | 'friends' | 'only_me';
+    occupation?: string;
+    workplace?: string;
+    workDescription?: string;
+    website?: string;
+    socialLinks?: User['socialLinks'];
   }
 ): Promise<{ success: boolean; error?: string }> {
   try {
-    const payload: Record<string, unknown> = {
+    const corePayload: Record<string, unknown> = {
       id: userId,
       updated_at: new Date().toISOString(),
     };
 
     const displayName = updates.fullName ?? updates.name;
     if (displayName !== undefined && displayName.trim().length > 0) {
-      payload.display_name = displayName.trim();
+      corePayload.display_name = displayName.trim();
     }
     if (updates.username !== undefined) {
-      payload.username = updates.username.replace(/^@/, '').trim();
+      corePayload.username = updates.username.replace(/^@/, '').trim();
     }
     if (updates.department !== undefined) {
-      payload.department = updates.department.trim();
+      corePayload.department = updates.department.trim();
     }
     if (updates.level !== undefined) {
-      payload.level = updates.level.trim();
+      corePayload.level = updates.level.trim();
     }
     if (updates.campus !== undefined) {
-      payload.campus = updates.campus.trim();
+      corePayload.campus = updates.campus.trim();
     }
     if (updates.bio !== undefined) {
-      payload.bio = updates.bio.trim();
+      corePayload.bio = updates.bio.trim();
     }
     if (updates.avatarUrl !== undefined) {
-      payload.avatar_url = updates.avatarUrl.trim();
+      corePayload.avatar_url = updates.avatarUrl.trim();
     }
     if (updates.avatarAssetId !== undefined) {
-      payload.avatar_asset_id = updates.avatarAssetId;
+      corePayload.avatar_asset_id = updates.avatarAssetId;
     }
 
-    const { error } = await supabase.from('profiles').upsert(payload, {
+    const baseExtendedPayload: Record<string, unknown> = { ...corePayload };
+    if (updates.faculty !== undefined) {
+      baseExtendedPayload.faculty = updates.faculty.trim();
+    }
+    if (updates.interests !== undefined) {
+      baseExtendedPayload.interests = updates.interests;
+    }
+    if (updates.coverUrl !== undefined) {
+      baseExtendedPayload.cover_url = updates.coverUrl.trim();
+    }
+    if (updates.coverAssetId !== undefined) {
+      baseExtendedPayload.cover_asset_id = updates.coverAssetId;
+    }
+    if (updates.basicProfileCompleted !== undefined) {
+      baseExtendedPayload.basic_profile_completed = updates.basicProfileCompleted;
+    }
+    if (updates.onboardingStage !== undefined) {
+      baseExtendedPayload.onboarding_stage = updates.onboardingStage;
+    }
+
+    const fullExtendedPayload: Record<string, unknown> = { ...baseExtendedPayload };
+    if (updates.hometown !== undefined) {
+      fullExtendedPayload.hometown = updates.hometown.trim();
+    }
+    if (updates.birthday !== undefined) {
+      fullExtendedPayload.birthday = updates.birthday.trim();
+    }
+    if (updates.birthdayVisibility !== undefined) {
+      fullExtendedPayload.birthday_visibility = updates.birthdayVisibility;
+    }
+    if (updates.occupation !== undefined) {
+      fullExtendedPayload.occupation = updates.occupation.trim();
+    }
+    if (updates.workplace !== undefined) {
+      fullExtendedPayload.workplace = updates.workplace.trim();
+    }
+    if (updates.workDescription !== undefined) {
+      fullExtendedPayload.work_description = updates.workDescription.trim();
+    }
+    if (updates.website !== undefined) {
+      fullExtendedPayload.website = updates.website.trim();
+    }
+    if (updates.socialLinks !== undefined) {
+      fullExtendedPayload.social_links = updates.socialLinks;
+    }
+
+    const { error } = await supabase.from('profiles').upsert(fullExtendedPayload, {
       onConflict: 'id',
     });
 
     if (error) {
+      const msg = (error.message || '').toLowerCase();
+      const isMissingCol =
+        error.code === '42703' ||
+        error.code === 'PGRST204' ||
+        msg.includes('column') ||
+        msg.includes('schema cache');
+
+      if (isMissingCol && Object.keys(fullExtendedPayload).length > Object.keys(baseExtendedPayload).length) {
+        const { error: baseExtErr } = await supabase.from('profiles').upsert(baseExtendedPayload, {
+          onConflict: 'id',
+        });
+        if (!baseExtErr) {
+          return { success: true };
+        }
+      }
+
+      if (isMissingCol && Object.keys(baseExtendedPayload).length > Object.keys(corePayload).length) {
+        const { error: fallbackError } = await supabase.from('profiles').upsert(corePayload, {
+          onConflict: 'id',
+        });
+        if (!fallbackError) {
+          return { success: true };
+        }
+        console.warn('Supabase saveProfileToSupabase core fallback error:', fallbackError.message);
+        return { success: false, error: fallbackError.message };
+      }
+
       console.warn('Supabase saveProfileToSupabase error:', error.message);
       return { success: false, error: error.message };
     }

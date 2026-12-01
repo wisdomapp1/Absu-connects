@@ -1,4 +1,5 @@
 import { supabase } from './supabase.ts';
+import { fetchOptionalApi } from './realtimeScaling.ts';
 import type {
   Story,
   UserStoryGroup,
@@ -441,7 +442,7 @@ export async function fetchActiveStories(currentUserId?: string): Promise<UserSt
     try {
       const headers = await getOptionalAuthHeaders();
       const qs = currentUserId ? `?userId=${encodeURIComponent(currentUserId)}` : '';
-      const apiRes = await fetch(`/api/stories${qs}`, { headers }).catch(() => null);
+      const apiRes = await fetchOptionalApi(`/api/stories${qs}`, { headers });
       const json = apiRes?.ok ? await parseApiJson(apiRes) : null;
       if (json?.success && Array.isArray(json.groups)) {
         return sortStoryGroups(json.groups as UserStoryGroup[], currentUserId);
@@ -719,7 +720,7 @@ export async function createStory(params: {
     // 1. Try Express API endpoint first (handles MPV1/MPV2 schema variations + admin fallback cleanly)
     try {
       const authHeaders = await getOptionalAuthHeaders();
-      const apiRes = await fetch('/api/stories', {
+      const apiRes = await fetchOptionalApi('/api/stories', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -741,7 +742,7 @@ export async function createStory(params: {
           fontStyle: fontStyle || null,
           expiresAt,
         }),
-      }).catch(() => null);
+      });
 
       const apiJson = apiRes ? await parseApiJson(apiRes) : null;
       if (apiRes && apiRes.ok && apiJson?.success && apiJson.story) {
@@ -896,11 +897,11 @@ export async function recordStoryView(
     }
 
     const authHeaders = await getOptionalAuthHeaders();
-    const apiRes = await fetch(`/api/stories/${encodeURIComponent(storyId)}/view`, {
+    const apiRes = await fetchOptionalApi(`/api/stories/${encodeURIComponent(storyId)}/view`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', ...authHeaders },
       body: JSON.stringify({ viewerId }),
-    }).catch(() => null);
+    });
     const json = apiRes?.ok ? await parseApiJson(apiRes) : null;
     if (json?.success) {
       invalidateStoryCache(storyId);
@@ -980,7 +981,7 @@ export async function setStoryReaction(
 
   try {
     const authHeaders = await getOptionalAuthHeaders();
-    const apiRes = await fetch(`/api/stories/${encodeURIComponent(storyId)}/reaction`, {
+    const apiRes = await fetchOptionalApi(`/api/stories/${encodeURIComponent(storyId)}/reaction`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', ...authHeaders },
       body: JSON.stringify({
@@ -988,7 +989,7 @@ export async function setStoryReaction(
         reaction: nextReaction,
         currentlyLiked: nextReaction === null,
       }),
-    }).catch(() => null);
+    });
     const json = apiRes?.ok ? await parseApiJson(apiRes) : null;
     if (json?.success && 'reaction' in json) {
       invalidateStoryCache(storyId);
@@ -1171,9 +1172,9 @@ export async function fetchStoryInsights(
 
   try {
     const authHeaders = await getOptionalAuthHeaders();
-    const apiRes = await fetch(`/api/stories/${encodeURIComponent(storyId)}/insights`, {
+    const apiRes = await fetchOptionalApi(`/api/stories/${encodeURIComponent(storyId)}/insights`, {
       headers: authHeaders,
-    }).catch(() => null);
+    });
     const json = apiRes?.ok ? await parseApiJson(apiRes) : null;
     if (json?.success && Array.isArray(json.views) && Array.isArray(json.reactions)) {
       return {
@@ -1358,10 +1359,10 @@ export async function deleteStory(
     }
 
     const authHeaders = await getOptionalAuthHeaders();
-    const apiDelRes = await fetch(`/api/stories/${encodeURIComponent(storyId)}`, {
+    const apiDelRes = await fetchOptionalApi(`/api/stories/${encodeURIComponent(storyId)}`, {
       method: 'DELETE',
       headers: authHeaders,
-    }).catch(() => null);
+    });
     const apiDelJson = apiDelRes?.ok ? await parseApiJson(apiDelRes) : null;
     if (apiDelJson?.success) {
       invalidateStoryCache(storyId);

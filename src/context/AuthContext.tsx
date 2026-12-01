@@ -5,6 +5,10 @@ import {
   fetchProfileById,
   saveProfileToSupabase,
 } from '../lib/profileService.ts';
+import {
+  calculateProfileCompletion,
+  evaluateProfileOnboardingStatus,
+} from '../lib/profileCompletion.ts';
 import { safeStorage, safeReplaceState } from '../utils/safeStorage.ts';
 import type { User } from '../types/index.ts';
 import { unregisterAllPushChannels } from '../lib/nativePushService.ts';
@@ -17,12 +21,32 @@ export type AuthView =
   | 'profile-setup'
   | 'app';
 
+export type OnboardingStage = 'basic' | 'optional' | 'completed';
+
+export interface SaveProfileUpdates {
+  fullName?: string;
+  username?: string;
+  department?: string;
+  faculty?: string;
+  level?: string;
+  campus?: string;
+  bio?: string;
+  interests?: string[];
+  avatarUrl?: string;
+  avatarAssetId?: string;
+  coverUrl?: string;
+  coverAssetId?: string;
+}
+
 export interface AuthContextType {
   user: SupabaseAuthUser | null;
   session: Session | null;
   profile: (User & { onboardingCompleted: boolean }) | null;
   loading: boolean;
   authView: AuthView;
+  onboardingStage: OnboardingStage;
+  requiresMandatoryProfileSetup: boolean;
+  isLegacyIncompleteProfile: boolean;
   isConfigured: boolean;
   configError: string | null;
   setAuthView: (view: AuthView) => void;
@@ -35,18 +59,11 @@ export interface AuthContextType {
   signOut: () => Promise<void>;
   resetPasswordForEmail: (email: string) => Promise<{ success: boolean; error?: string }>;
   updateUserPassword: (password: string) => Promise<{ success: boolean; error?: string }>;
-  saveProfile: (updates: {
-    fullName?: string;
-    username?: string;
-    department?: string;
-    faculty?: string;
-    level?: string;
-    campus?: string;
-    bio?: string;
-    interests?: string[];
-    avatarUrl?: string;
-    avatarAssetId?: string;
-  }) => Promise<{ success: boolean; error?: string }>;
+  saveProfile: (
+    updates: SaveProfileUpdates,
+    options?: { nextStage?: OnboardingStage }
+  ) => Promise<{ success: boolean; error?: string }>;
+  deferOptionalProfileEnhancement: () => Promise<void>;
   skipOnboarding: () => Promise<void>;
   refreshProfile: () => Promise<void>;
 }
@@ -57,6 +74,9 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const [session, setSession] = useState<Session | null>(null);
   const [user, setUser] = useState<SupabaseAuthUser | null>(null);
   const [profile, setProfile] = useState<(User & { onboardingCompleted: boolean }) | null>(null);
+  const [onboardingStage, setOnboardingStage] = useState<OnboardingStage>('completed');
+  const [requiresMandatoryProfileSetup, setRequiresMandatoryProfileSetup] = useState<boolean>(false);
+  const [isLegacyIncompleteProfile, setIsLegacyIncompleteProfile] = useState<boolean>(false);
   const [loading, setLoading] = useState<boolean>(true);
   const [authView, setAuthViewState] = useState<AuthView>(() => {
     if (typeof window !== 'undefined') {
@@ -89,6 +109,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     promise: Promise<void>;
   } | null>(null);
   const activeSessionRef = React.useRef<Session | null>(null);
+  const requiresMandatorySetupRef = React.useRef<boolean>(false);
   const explicitSignOutRef = React.useRef<boolean>(false);
   const authTransitionRef = React.useRef<boolean>(false);
   const signOutRecoveryPromiseRef = React.useRef<Promise<boolean> | null>(null);
@@ -136,13 +157,15 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   }, []);
 
   const setAuthView = React.useCallback((view: AuthView) => {
-    setAuthViewState((prev) => (prev === view ? prev : view));
+    const guardedView: AuthView =
+      view === 'app' && requiresMandatorySetupRef.current ? 'profile-setup' : view;
+    setAuthViewState((prev) => (prev === guardedView ? prev : guardedView));
     // Update URL query view without page reload only when needed
     if (typeof window !== 'undefined') {
       try {
         const url = new URL(window.location.href);
         const currentViewParam = url.searchParams.get('view');
-        const nextViewParam = view === 'app' ? null : view;
+        const nextViewParam = guardedView === 'app' ? null : guardedView;
         if (currentViewParam !== nextViewParam) {
           if (nextViewParam === null) {
             url.searchParams.delete('view');
@@ -159,7 +182,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     async (
       userId: string,
       authEmail?: string | null,
-      options?: { force?: boolean; userMetadata?: Record<string, any> }
+      options?: { force?: boolean; userMetadata?: Record<string, any>; userCreatedAt?: string | null }
     ) => {
       const force = Boolean(options?.force);
 
@@ -173,67 +196,73 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       }
 
       const run = (async () => {
-        // 1. Check local persistent store for this specific user
         const localStatus =
           safeStorage.getItem(`absu_onboarding_${userId}`) ||
           safeStorage.getItem(`absu_user_onboarded_${userId}`);
 
-        // 2. Check Supabase user metadata passed from active session/user without calling auth.getUser()
-        // (auth.getUser() can trigger GoTrueClient._removeSession() on transient session_not_found errors)
-        const meta = options?.userMetadata || activeSessionRef.current?.user?.user_metadata;
-        const metaOnboarded = Boolean(
-          meta?.onboarding_completed || meta?.onboarding_skipped
-        );
+        const sessionUser = activeSessionRef.current?.user;
+        const meta = options?.userMetadata || sessionUser?.user_metadata || {};
+        const authCreatedAt = options?.userCreatedAt || sessionUser?.created_at || null;
 
-        const loaded = await fetchProfileById(userId, authEmail);
-
-        // If profile row exists in DB, or user has marked skipped/completed in local/metadata
-        const isAlreadyOnboardedOrSkipped = Boolean(
-          localStatus === 'completed' ||
-            localStatus === 'skipped' ||
-            localStatus === 'true' ||
-            metaOnboarded ||
-            (loaded !== null && Boolean(loaded.id))
-        );
-
+        const loaded = await fetchProfileById(userId, authEmail, meta);
         loadedProfileUserIdRef.current = userId;
 
-        if (loaded) {
-          const isComplete = isAlreadyOnboardedOrSkipped || loaded.onboardingCompleted;
-          setProfile({
-            ...loaded,
-            onboardingCompleted: isComplete,
-          });
+        const fallbackName =
+          (typeof meta.full_name === 'string' && meta.full_name.trim()) ||
+          (typeof meta.name === 'string' && meta.name.trim()) ||
+          (authEmail ? authEmail.split('@')[0] : 'ABSU Student');
 
-          if (isComplete) {
-            setAuthView('app');
-          } else {
-            setAuthView('profile-setup');
-          }
-        } else {
-          // Profile row does not exist yet; create provisional user
-          const provisionalUser: User & { onboardingCompleted: boolean } = {
-            id: userId,
-            name: authEmail ? authEmail.split('@')[0] : 'ABSU Student',
-            avatar: `https://api.dicebear.com/7.x/initials/svg?seed=${encodeURIComponent(
-              authEmail || 'ABSU'
+        const profileForEval: User & { onboardingCompleted: boolean } = loaded || {
+          id: userId,
+          name: fallbackName,
+          avatar:
+            (typeof meta.avatar_url === 'string' && meta.avatar_url.trim()) ||
+            `https://api.dicebear.com/7.x/initials/svg?seed=${encodeURIComponent(
+              fallbackName || 'ABSU'
             )}&backgroundColor=6d45d9&textColor=ffffff`,
-            handle: '@student',
-            department: 'Undergraduate Student',
-            faculty: 'Abia State University',
-            level: '100 Level',
-            campus: 'Uturu (Main Campus)',
-            bio: '',
-            interests: [],
-            relationshipState: 'self',
-            onboardingCompleted: isAlreadyOnboardedOrSkipped,
-          };
-          setProfile(provisionalUser);
-          if (isAlreadyOnboardedOrSkipped) {
-            setAuthView('app');
-          } else {
-            setAuthView('profile-setup');
-          }
+          coverUrl: typeof meta.cover_url === 'string' ? meta.cover_url : undefined,
+          coverAssetId: typeof meta.cover_asset_id === 'string' ? meta.cover_asset_id : undefined,
+          handle: '@student',
+          department:
+            (typeof meta.department === 'string' && meta.department.trim()) ||
+            'Undergraduate Student',
+          faculty:
+            (typeof meta.faculty === 'string' && meta.faculty.trim()) ||
+            'Abia State University',
+          level: typeof meta.level === 'string' ? meta.level.trim() : '',
+          campus:
+            (typeof meta.campus === 'string' && meta.campus.trim()) ||
+            'Uturu (Main Campus)',
+          bio: typeof meta.bio === 'string' ? meta.bio : '',
+          interests: Array.isArray(meta.interests) ? meta.interests : [],
+          relationshipState: 'self',
+          onboardingCompleted: false,
+        };
+
+        const evaluation = evaluateProfileOnboardingStatus({
+          profile: profileForEval,
+          profileCreatedAt: loaded?.createdAt,
+          authUserCreatedAt: authCreatedAt,
+          authUserMetadata: meta,
+          localOnboardingStatus: localStatus,
+        });
+
+        requiresMandatorySetupRef.current = evaluation.requiresMandatorySetup;
+        setRequiresMandatoryProfileSetup(evaluation.requiresMandatorySetup);
+        setIsLegacyIncompleteProfile(evaluation.isLegacyIncompleteUser);
+        setOnboardingStage(evaluation.stage);
+
+        setProfile({
+          ...profileForEval,
+          basicProfileCompleted: evaluation.isBasicComplete,
+          onboardingStage: evaluation.stage,
+          onboardingCompleted: !evaluation.requiresMandatorySetup,
+        });
+
+        if (evaluation.requiresMandatorySetup || evaluation.stage === 'optional') {
+          setAuthView('profile-setup');
+        } else {
+          setAuthView('app');
         }
       })();
 
@@ -294,8 +323,11 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
           if (!isRecovery) {
             await loadUserProfile(data.session.user.id, data.session.user.email, {
               userMetadata: data.session.user.user_metadata,
+              userCreatedAt: data.session.user.created_at,
             });
           }
+        } else if (mounted && viewParam === 'profile-setup') {
+          setAuthViewState('signin');
         }
       } catch (err) {
         console.warn('Auth init error:', err);
@@ -331,6 +363,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
           if (loadedProfileUserIdRef.current !== currentSession.user.id) {
             await loadUserProfile(currentSession.user.id, currentSession.user.email, {
               userMetadata: currentSession.user.user_metadata,
+              userCreatedAt: currentSession.user.created_at,
             });
           }
         }
@@ -356,6 +389,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         if (loadedProfileUserIdRef.current !== currentSession.user.id) {
           await loadUserProfile(currentSession.user.id, currentSession.user.email, {
             userMetadata: currentSession.user.user_metadata,
+            userCreatedAt: currentSession.user.created_at,
           });
         }
         return;
@@ -480,13 +514,15 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         explicitSignOutRef.current = false;
         loadedProfileUserIdRef.current = null;
         profileFetchPromiseRef.current = null;
+        requiresMandatorySetupRef.current = false;
+        setRequiresMandatoryProfileSetup(false);
+        setIsLegacyIncompleteProfile(false);
+        setOnboardingStage('completed');
         updateSessionStable(null);
         updateUserStable(null);
         setProfile(null);
         setAuthViewState((prev) =>
-          ['signup', 'forgot-password', 'reset-password', 'profile-setup'].includes(prev)
-            ? prev
-            : 'signin'
+          ['signup', 'forgot-password', 'reset-password'].includes(prev) ? prev : 'signin'
         );
       }
     });
@@ -517,6 +553,11 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
           data: {
             full_name: fullName.trim(),
             name: fullName.trim(),
+            onboarding_version: 2,
+            requires_basic_profile_setup: true,
+            basic_profile_completed: false,
+            onboarding_completed: false,
+            onboarding_stage: 'basic',
           },
           emailRedirectTo: `${window.location.origin}/?view=profile-setup`,
         },
@@ -532,13 +573,16 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         safeStorage.removeItem('absu_explicit_signout_ts');
         updateSessionStable(data.session);
         updateUserStable(data.user);
-        // Save initial profile row with name
+        // Save initial profile display_name only (basic setup remains mandatory)
         await saveProfileToSupabase(data.user.id, {
           fullName: fullName.trim(),
+          basicProfileCompleted: false,
+          onboardingStage: 'basic',
         });
         await loadUserProfile(data.user.id, email, {
           force: true,
           userMetadata: data.user.user_metadata,
+          userCreatedAt: data.user.created_at,
         });
         setAuthViewState('profile-setup');
         return { success: true, requireEmailConfirmation: false };
@@ -587,6 +631,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         await loadUserProfile(data.user.id, data.user.email, {
           force: true,
           userMetadata: data.user.user_metadata,
+          userCreatedAt: data.user.created_at,
         });
         return { success: true };
       }
@@ -611,6 +656,10 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     }
     loadedProfileUserIdRef.current = null;
     profileFetchPromiseRef.current = null;
+    requiresMandatorySetupRef.current = false;
+    setRequiresMandatoryProfileSetup(false);
+    setIsLegacyIncompleteProfile(false);
+    setOnboardingStage('completed');
     updateSessionStable(null);
     updateUserStable(null);
     setProfile(null);
@@ -664,40 +713,104 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     }
   };
 
-  const saveProfile = async (updates: {
-    fullName?: string;
-    username?: string;
-    department?: string;
-    faculty?: string;
-    level?: string;
-    campus?: string;
-    bio?: string;
-    interests?: string[];
-    avatarUrl?: string;
-    avatarAssetId?: string;
-  }): Promise<{ success: boolean; error?: string }> => {
+  const saveProfile = async (
+    updates: SaveProfileUpdates,
+    options?: { nextStage?: OnboardingStage }
+  ): Promise<{ success: boolean; error?: string }> => {
     if (!user) {
       return { success: false, error: 'User is not authenticated' };
     }
 
-    // Persist completed onboarding state locally
-    safeStorage.setItem(`absu_onboarding_${user.id}`, 'completed');
+    const mergedCandidate = {
+      avatar: updates.avatarUrl ?? profile?.avatar,
+      name: updates.fullName ?? profile?.name,
+      department: updates.department ?? profile?.department,
+      faculty: updates.faculty ?? profile?.faculty,
+      level: updates.level ?? profile?.level,
+      bio: updates.bio !== undefined ? updates.bio : profile?.bio,
+      interests: updates.interests ?? profile?.interests,
+      coverUrl: updates.coverUrl !== undefined ? updates.coverUrl : profile?.coverUrl,
+    };
 
-    // Persist completed onboarding in Supabase user metadata
+    const completionCheck = calculateProfileCompletion(mergedCandidate, {
+      allowBlobPreview: false,
+    });
+
+    const requestedStage: OnboardingStage = options?.nextStage || 'completed';
+
+    if (requiresMandatorySetupRef.current && !completionCheck.isBasicComplete) {
+      const missingLabels = completionCheck.missingBasicFields.map((f) => f.label).join(', ');
+      return {
+        success: false,
+        error: `Please complete all required basic profile details (${missingLabels}) before continuing.`,
+      };
+    }
+
+    const effectiveStage: OnboardingStage = completionCheck.isBasicComplete
+      ? requestedStage
+      : requiresMandatorySetupRef.current
+      ? 'basic'
+      : 'completed';
+
+    const basicComplete = completionCheck.isBasicComplete;
+
+    if (basicComplete && effectiveStage === 'completed') {
+      safeStorage.setItem(`absu_onboarding_${user.id}`, 'completed');
+      safeStorage.setItem(`absu_user_onboarded_${user.id}`, 'true');
+    }
+
+    let nextUserMetadata: Record<string, any> = { ...(user.user_metadata || {}) };
     try {
-      await supabase.auth.updateUser({
-        data: {
-          onboarding_completed: true,
-          faculty: updates.faculty,
-          interests: updates.interests,
-        },
+      const metaUpdatePayload: Record<string, any> = {
+        onboarding_version: 2,
+        basic_profile_completed: basicComplete,
+        onboarding_completed: basicComplete && effectiveStage === 'completed',
+        onboarding_stage: effectiveStage,
+      };
+      if (updates.fullName !== undefined) {
+        metaUpdatePayload.full_name = updates.fullName;
+        metaUpdatePayload.name = updates.fullName;
+      }
+      if (updates.department !== undefined) metaUpdatePayload.department = updates.department;
+      if (updates.faculty !== undefined) metaUpdatePayload.faculty = updates.faculty;
+      if (updates.level !== undefined) metaUpdatePayload.level = updates.level;
+      if (updates.campus !== undefined) metaUpdatePayload.campus = updates.campus;
+      if (updates.bio !== undefined) metaUpdatePayload.bio = updates.bio;
+      if (updates.interests !== undefined) metaUpdatePayload.interests = updates.interests;
+      if (updates.avatarUrl !== undefined) metaUpdatePayload.avatar_url = updates.avatarUrl;
+      if (updates.coverUrl !== undefined) metaUpdatePayload.cover_url = updates.coverUrl;
+      if (updates.coverAssetId !== undefined) metaUpdatePayload.cover_asset_id = updates.coverAssetId;
+
+      const { data: updatedUserRes } = await supabase.auth.updateUser({
+        data: metaUpdatePayload,
       });
+      if (updatedUserRes?.user) {
+        nextUserMetadata = updatedUserRes.user.user_metadata || {
+          ...nextUserMetadata,
+          ...metaUpdatePayload,
+        };
+        updateUserStable(updatedUserRes.user);
+      } else {
+        nextUserMetadata = { ...nextUserMetadata, ...metaUpdatePayload };
+      }
     } catch (e) {
       console.warn('Could not update auth user metadata:', e);
     }
 
-    const res = await saveProfileToSupabase(user.id, updates);
+    const res = await saveProfileToSupabase(user.id, {
+      ...updates,
+      basicProfileCompleted: basicComplete,
+      onboardingStage: effectiveStage,
+    });
+
     if (res.success) {
+      const mandatoryStillRequired =
+        !basicComplete && !isLegacyIncompleteProfile && requiresMandatorySetupRef.current;
+      requiresMandatorySetupRef.current = mandatoryStillRequired;
+      setRequiresMandatoryProfileSetup(mandatoryStillRequired);
+      setIsLegacyIncompleteProfile(!basicComplete && !mandatoryStillRequired);
+      setOnboardingStage(effectiveStage);
+
       if (profile) {
         setProfile({
           ...profile,
@@ -709,62 +822,107 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
           bio: updates.bio !== undefined ? updates.bio : profile.bio,
           interests: updates.interests || profile.interests,
           avatar: updates.avatarUrl || profile.avatar,
-          onboardingCompleted: true,
+          avatarAssetId: updates.avatarAssetId ?? profile.avatarAssetId,
+          coverUrl: updates.coverUrl !== undefined ? updates.coverUrl : profile.coverUrl,
+          coverAssetId: updates.coverAssetId ?? profile.coverAssetId,
+          basicProfileCompleted: basicComplete,
+          onboardingStage: effectiveStage,
+          onboardingCompleted: !mandatoryStillRequired,
         });
       }
-      setAuthView('app');
-      await loadUserProfile(user.id, user.email, { force: true });
-      import('../lib/notificationService.ts')
-        .then(({ triggerWelcomeDiscoveryNotification }) => triggerWelcomeDiscoveryNotification(user.id))
-        .catch(() => {});
+
+      if (effectiveStage === 'optional' || mandatoryStillRequired) {
+        setAuthView('profile-setup');
+      } else {
+        setAuthView('app');
+      }
+
+      await loadUserProfile(user.id, user.email, {
+        force: true,
+        userMetadata: nextUserMetadata,
+        userCreatedAt: user.created_at,
+      });
+
+      if (basicComplete && effectiveStage === 'completed') {
+        import('../lib/notificationService.ts')
+          .then(({ triggerWelcomeDiscoveryNotification }) => triggerWelcomeDiscoveryNotification(user.id))
+          .catch(() => {});
+      }
     }
     return res;
   };
 
-  const skipOnboarding = async () => {
+  const deferOptionalProfileEnhancement = async () => {
     if (!user) return;
+    const currentCompletion = calculateProfileCompletion(profile || {}, {
+      allowBlobPreview: false,
+    });
+    if (!currentCompletion.isBasicComplete && requiresMandatorySetupRef.current) {
+      // Mandatory Stage 1 cannot be deferred
+      setOnboardingStage('basic');
+      setAuthView('profile-setup');
+      return;
+    }
 
-    // 1. Persist skip in localStorage for instant synchronous restoration
-    safeStorage.setItem(`absu_onboarding_${user.id}`, 'skipped');
+    safeStorage.setItem(`absu_onboarding_${user.id}`, 'completed');
     safeStorage.setItem(`absu_user_onboarded_${user.id}`, 'true');
 
-    // 2. Persist skip in Supabase user metadata across devices & sessions
+    let nextMeta: Record<string, any> = {
+      ...(user.user_metadata || {}),
+      onboarding_version: 2,
+      basic_profile_completed: currentCompletion.isBasicComplete,
+      onboarding_completed: true,
+      onboarding_stage: 'completed',
+    };
+
     try {
-      await supabase.auth.updateUser({
-        data: { onboarding_skipped: true, onboarding_completed: true },
+      const { data: updatedUserRes } = await supabase.auth.updateUser({
+        data: {
+          onboarding_version: 2,
+          basic_profile_completed: currentCompletion.isBasicComplete,
+          onboarding_completed: true,
+          onboarding_stage: 'completed',
+        },
       });
+      if (updatedUserRes?.user) {
+        nextMeta = updatedUserRes.user.user_metadata || nextMeta;
+        updateUserStable(updatedUserRes.user);
+      }
     } catch (e) {
-      console.warn('Could not persist skip in Supabase user metadata:', e);
+      console.warn('Could not persist optional stage deferral:', e);
     }
 
-    // 3. Upsert initial profile in Supabase profiles table so the row exists in DB
-    try {
-      await saveProfileToSupabase(user.id, {
-        fullName:
-          profile?.name ||
-          user.user_metadata?.full_name ||
-          user.user_metadata?.display_name ||
-          user.email?.split('@')[0] ||
-          'ABSU Student',
-        department: profile?.department || 'Undergraduate Student',
-        faculty: profile?.faculty || 'Abia State University',
-        level: profile?.level || '100 Level',
-        campus: profile?.campus || 'Uturu (Main Campus)',
-      });
-    } catch (e) {
-      console.warn('Could not upsert profile on skip:', e);
-    }
+    await saveProfileToSupabase(user.id, {
+      basicProfileCompleted: currentCompletion.isBasicComplete,
+      onboardingStage: 'completed',
+    }).catch(() => {});
 
-    // 4. Mark profile as complete in-memory
+    requiresMandatorySetupRef.current = false;
+    setRequiresMandatoryProfileSetup(false);
+    setOnboardingStage('completed');
     if (profile) {
-      setProfile({ ...profile, onboardingCompleted: true });
+      setProfile({
+        ...profile,
+        onboardingStage: 'completed',
+        onboardingCompleted: true,
+      });
     }
 
-    // 5. Trigger idempotent welcome notification non-blockingly & navigate into app
     import('../lib/notificationService.ts')
       .then(({ triggerWelcomeDiscoveryNotification }) => triggerWelcomeDiscoveryNotification(user.id))
       .catch(() => {});
+
     setAuthView('app');
+    void loadUserProfile(user.id, user.email, {
+      force: true,
+      userMetadata: nextMeta,
+      userCreatedAt: user.created_at,
+    });
+  };
+
+  const skipOnboarding = async () => {
+    // Stage 1 mandatory basic setup cannot be skipped; only Stage 2 optional enhancement can be deferred.
+    await deferOptionalProfileEnhancement();
   };
 
   const refreshProfile = async () => {
@@ -772,6 +930,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       await loadUserProfile(user.id, user.email, {
         force: true,
         userMetadata: user.user_metadata,
+        userCreatedAt: user.created_at,
       });
     }
   };
@@ -784,6 +943,9 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         profile,
         loading,
         authView,
+        onboardingStage,
+        requiresMandatoryProfileSetup,
+        isLegacyIncompleteProfile,
         isConfigured,
         configError,
         setAuthView,
@@ -793,6 +955,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         resetPasswordForEmail,
         updateUserPassword,
         saveProfile,
+        deferOptionalProfileEnhancement,
         skipOnboarding,
         refreshProfile,
       }}

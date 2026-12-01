@@ -12,6 +12,24 @@ export interface User {
   mutualFriendsCount?: number;
   isVerified?: boolean;
   avatarAssetId?: string;
+  coverUrl?: string;
+  coverAssetId?: string;
+  basicProfileCompleted?: boolean;
+  onboardingStage?: 'basic' | 'optional' | 'completed';
+  createdAt?: string;
+  hometown?: string;
+  birthday?: string;
+  birthdayVisibility?: 'public' | 'friends' | 'only_me';
+  occupation?: string;
+  workplace?: string;
+  workDescription?: string;
+  website?: string;
+  socialLinks?: {
+    x?: string;
+    instagram?: string;
+    linkedin?: string;
+    github?: string;
+  };
   relationshipState: 'self' | 'none' | 'request_sent' | 'request_received' | 'friends';
 }
 

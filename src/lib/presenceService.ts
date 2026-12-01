@@ -1,4 +1,5 @@
 import { supabase } from './supabase.ts';
+import { chunkIds, shouldTriggerTimedSync } from './realtimeScaling.ts';
 
 export interface UserPresenceRecord {
   user_id: string;
@@ -7,9 +8,17 @@ export interface UserPresenceRecord {
 }
 
 const TWO_MINUTES_MS = 2 * 60 * 1000;
+const MIN_HEARTBEAT_COOLDOWN_MS = 60_000;
+const PRESENCE_BATCH_SIZE = 80;
 
 let lastErrorTimestamp = 0;
 const ERROR_COOLDOWN_MS = 60000; // 1-minute backoff if database permissions are unavailable
+const lastHeartbeatByUser = new Map<string, number>();
+
+export function resetPresenceCooldownForTests(): void {
+  lastHeartbeatByUser.clear();
+  lastErrorTimestamp = 0;
+}
 
 /**
  * Checks whether a last_seen_at timestamp indicates a user is currently online (within 2 minutes).
@@ -23,18 +32,30 @@ export function isOnlineTimestamp(lastSeenAt?: string | null): boolean {
 }
 
 /**
- * Upsert the authenticated user's presence heartbeat into public.user_presence
- * Only executes if an authenticated user session is active.
+ * Upsert the authenticated user's presence heartbeat into public.user_presence.
+ * Enforces a 60s minimum write cooldown per user to prevent focus/visibility event churn.
  */
-export async function updateMyPresence(userId: string): Promise<boolean> {
+export async function updateMyPresence(
+  userId: string,
+  options?: { force?: boolean }
+): Promise<boolean> {
   if (!userId) return false;
+
+  const nowMs = Date.now();
+  const prevWriteAt = lastHeartbeatByUser.get(userId) || 0;
+  if (!options?.force && !shouldTriggerTimedSync(prevWriteAt, nowMs, MIN_HEARTBEAT_COOLDOWN_MS)) {
+    return false;
+  }
+
   try {
-    // Verify an active session exists so the request carries the authenticated Bearer token
-    const { data: { session } } = await supabase.auth.getSession();
+    const {
+      data: { session },
+    } = await supabase.auth.getSession();
     if (!session?.user || session.user.id !== userId) {
-      // Unauthenticated or mismatched session; do not send under anon role
       return false;
     }
+
+    lastHeartbeatByUser.set(userId, Date.now());
 
     const now = new Date().toISOString();
     const { error } = await supabase.from('user_presence').upsert(
@@ -53,13 +74,13 @@ export async function updateMyPresence(userId: string): Promise<boolean> {
       return false;
     }
     return true;
-  } catch (err) {
+  } catch {
     return false;
   }
 }
 
 /**
- * Fetch presence records for a list of user IDs
+ * Fetch presence records for a list of user IDs in bounded batches (80 UUIDs per request).
  * Strictly requires an active authenticated session; never executes under anon role.
  */
 export async function fetchPresences(
@@ -67,47 +88,62 @@ export async function fetchPresences(
 ): Promise<Record<string, string>> {
   if (!userIds || userIds.length === 0) return {};
 
-  // Guard 1: Verify authenticated session before querying
   try {
-    const { data: { session } } = await supabase.auth.getSession();
+    const {
+      data: { session },
+    } = await supabase.auth.getSession();
     if (!session?.user) {
-      // Anonymous or unauthenticated: do not hit user_presence table
       return {};
     }
   } catch {
     return {};
   }
 
-  // Guard 2: Backoff if previous call encountered 42501 permission error to avoid infinite retry loops
   if (Date.now() - lastErrorTimestamp < ERROR_COOLDOWN_MS) {
     return {};
   }
 
+  const batches = chunkIds(
+    userIds.filter((id) => typeof id === 'string' && id.trim().length > 0),
+    PRESENCE_BATCH_SIZE
+  );
+  if (batches.length === 0) return {};
+
   try {
-    const { data, error } = await supabase
-      .from('user_presence')
-      .select('user_id, last_seen_at')
-      .in('user_id', userIds);
-
-    if (error) {
-      if (error.code === '42501' || error.message?.includes('permission denied')) {
-        lastErrorTimestamp = Date.now();
-      }
-      console.warn('Supabase fetchPresences note:', error.message);
-      return {};
-    }
-
-    // Reset cooldown on success
-    lastErrorTimestamp = 0;
+    const results = await Promise.all(
+      batches.map((batch) =>
+        supabase
+          .from('user_presence')
+          .select('user_id, last_seen_at')
+          .in('user_id', batch)
+      )
+    );
 
     const presenceMap: Record<string, string> = {};
-    for (const row of data || []) {
-      if (row.user_id && row.last_seen_at) {
-        presenceMap[row.user_id] = row.last_seen_at;
+    let hadError = false;
+
+    for (const { data, error } of results) {
+      if (error) {
+        hadError = true;
+        if (error.code === '42501' || error.message?.includes('permission denied')) {
+          lastErrorTimestamp = Date.now();
+        }
+        console.warn('Supabase fetchPresences note:', error.message);
+        continue;
+      }
+      for (const row of data || []) {
+        if (row.user_id && row.last_seen_at) {
+          presenceMap[row.user_id] = row.last_seen_at;
+        }
       }
     }
+
+    if (!hadError) {
+      lastErrorTimestamp = 0;
+    }
+
     return presenceMap;
-  } catch (err) {
+  } catch {
     return {};
   }
 }

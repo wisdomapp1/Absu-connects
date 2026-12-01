@@ -1,4 +1,5 @@
 import { supabase } from './supabase.ts';
+import { fetchOptionalApi } from './realtimeScaling.ts';
 import type { Post, PostMediaItem } from '../types/index.ts';
 import {
   fetchModeratedPostIds,
@@ -171,7 +172,7 @@ export async function fetchReelsFeedPage(options: {
       const headers = await getOptionalAuthHeaders();
       const params = new URLSearchParams({ limit: String(limit) });
       if (cursor) params.set('before', cursor);
-      const apiRes = await fetch(`/api/posts/reels?${params.toString()}`, { headers }).catch(() => null);
+      const apiRes = await fetchOptionalApi(`/api/posts/reels?${params.toString()}`, { headers });
       const json = apiRes?.ok ? await parseApiJson(apiRes) : null;
       if (json?.success && Array.isArray(json.posts)) {
         const rows = json.posts as SupabasePostRow[];
@@ -402,7 +403,7 @@ export async function searchReelsVideos(
     try {
       const headers = await getOptionalAuthHeaders();
       const params = new URLSearchParams({ q: cleaned, limit: String(limit) });
-      const apiRes = await fetch(`/api/posts/reels/search?${params.toString()}`, { headers }).catch(() => null);
+      const apiRes = await fetchOptionalApi(`/api/posts/reels/search?${params.toString()}`, { headers });
       const json = apiRes?.ok ? await parseApiJson(apiRes) : null;
       if (json?.success && Array.isArray(json.posts)) {
         const rows = json.posts as SupabasePostRow[];

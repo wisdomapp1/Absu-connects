@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import { useApp } from '../../context/AppContext.tsx';
+import { useAuth } from '../../context/AuthContext.tsx';
 import { PostComposer } from './PostComposer.tsx';
 import { AnonymousPostFeedCard } from './AnonymousPostFeedCard.tsx';
 import { AnonymousIntroModal } from '../anonymous/AnonymousIntroModal.tsx';
@@ -10,9 +11,10 @@ import { PostCard } from './PostCard.tsx';
 import { StoriesBar } from '../stories/StoriesBar.tsx';
 import { CreateStoryModal } from '../stories/CreateStoryModal.tsx';
 import { fetchActiveStories, sortStoryGroups } from '../../lib/storyService.ts';
+import { calculateProfileCompletion } from '../../lib/profileCompletion.ts';
 import type { UserStoryGroup } from '../../types/stories.ts';
 import { filterPosts } from '../../utils/logic.ts';
-import { Loader2, Sparkles } from 'lucide-react';
+import { ArrowUp, Loader2, Sparkles, X } from 'lucide-react';
 
 export const HomeView: React.FC = () => {
   const {
@@ -26,12 +28,17 @@ export const HomeView: React.FC = () => {
     feedFilter,
     setCreatePostModalOpen,
     refreshPosts,
+    pendingNewPostsCount,
+    applyPendingNewPosts,
     isRefreshingScreen,
     addToast,
     openStoryGroups,
+    setEditProfileModalOpen,
   } = useApp();
+  const { isLegacyIncompleteProfile } = useAuth();
   const [anonIntroOpen, setAnonIntroOpen] = useState(false);
   const [anonSubmitOpen, setAnonSubmitOpen] = useState(false);
+  const [profileBannerDismissed, setProfileBannerDismissed] = useState(false);
 
   // Stories state
   const [storyGroups, setStoryGroups] = useState<UserStoryGroup[]>([]);
@@ -177,6 +184,52 @@ export const HomeView: React.FC = () => {
         />
       )}
 
+      {/* 0b. Non-intrusive Legacy Incomplete / Optional Profile Reminder */}
+      {activeIdentity.type !== 'page' &&
+        currentUser.id &&
+        !profileBannerDismissed &&
+        (() => {
+          const completion = calculateProfileCompletion(currentUser, {
+            allowBlobPreview: false,
+          });
+          if (!isLegacyIncompleteProfile && completion.percentage >= 100) {
+            return null;
+          }
+          return (
+            <div className="px-3.5 py-2.5 rounded-2xl bg-[var(--color-bg-card)] border border-[var(--color-border)] flex items-center justify-between gap-3 shadow-xs">
+              <div className="min-w-0 flex-1">
+                <p className="text-xs font-bold text-[var(--color-text-primary)] truncate">
+                  {isLegacyIncompleteProfile
+                    ? 'Complete your student profile'
+                    : `Profile ${completion.percentage}% complete`}
+                </p>
+                <p className="text-[11px] text-[var(--color-text-secondary)] truncate">
+                  {isLegacyIncompleteProfile
+                    ? 'Completing your profile helps ABSU students recognize and discover you.'
+                    : 'Add your bio, interests, or cover photo anytime.'}
+                </p>
+              </div>
+              <div className="flex items-center gap-1.5 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => setEditProfileModalOpen(true)}
+                  className="px-3 py-1.5 rounded-xl bg-[var(--color-primary-subtle)] text-[var(--color-primary)] hover:bg-[var(--color-primary)] hover:text-white text-[11px] font-bold transition-colors"
+                >
+                  Complete Profile
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setProfileBannerDismissed(true)}
+                  className="w-7 h-7 rounded-lg flex items-center justify-center text-[var(--color-text-secondary)] hover:bg-[var(--color-bg-main)]"
+                  aria-label="Dismiss profile reminder"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            </div>
+          );
+        })()}
+
       {/* 1. Post Composer */}
       <PostComposer onOpenAnonymous={() => setAnonIntroOpen(true)} />
 
@@ -192,6 +245,29 @@ export const HomeView: React.FC = () => {
       <div className="py-1">
         <FeedFilters />
       </div>
+
+      {/* 3b. Buffered Realtime New Posts Banner */}
+      {pendingNewPostsCount > 0 && (
+        <div className="sticky top-16 z-20 flex justify-center pointer-events-none">
+          <button
+            type="button"
+            onClick={() => {
+              if (typeof window !== 'undefined') {
+                window.scrollTo({ top: 0, behavior: 'smooth' });
+              }
+              void applyPendingNewPosts();
+            }}
+            className="pointer-events-auto inline-flex items-center gap-1.5 px-4 py-2 rounded-full bg-[var(--color-primary)] hover:bg-[var(--color-primary-hover)] text-white text-xs font-bold shadow-md transition-transform active:scale-95"
+          >
+            <ArrowUp className="w-3.5 h-3.5" />
+            <span>
+              {pendingNewPostsCount === 1
+                ? '1 new post available'
+                : `${pendingNewPostsCount} new posts available`}
+            </span>
+          </button>
+        </div>
+      )}
 
       {/* 4. Posts List */}
       {loadingPosts ? (

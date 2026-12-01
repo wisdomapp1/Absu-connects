@@ -107,7 +107,15 @@ export const SettingsView: React.FC = () => {
 
   // Audience & Visibility state
   const [postAudience, setPostAudience] = useState<'campus' | 'public' | 'friends'>('campus');
-  const [profileAudience, setProfileAudience] = useState<'campus' | 'friends' | 'public'>('campus');
+  const [profileAudience, setProfileAudience] = useState<'campus' | 'friends' | 'public'>(() => {
+    if (typeof window !== 'undefined' && user?.id) {
+      const stored = safeStorage.getItem(`absu_profile_audience_${user.id}`);
+      if (stored === 'campus' || stored === 'friends' || stored === 'public') {
+        return stored;
+      }
+    }
+    return 'campus';
+  });
   const [friendRequestAudience, setFriendRequestAudience] = useState<'all' | 'friends_of_friends'>('all');
 
   // Change Password state
@@ -330,6 +338,9 @@ export const SettingsView: React.FC = () => {
               key={option.id}
               onClick={() => {
                 setProfileAudience(option.id as any);
+                if (user?.id) {
+                  safeStorage.setItem(`absu_profile_audience_${user.id}`, option.id);
+                }
                 addToast(`Profile visibility: ${option.title}`, 'info');
               }}
               className={`p-3 rounded-xl border text-left flex items-start justify-between transition-colors ${
